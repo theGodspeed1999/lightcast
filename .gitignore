@@ -1,2 +1,6 @@
 target/
 shots/
+.cargo/
+HANDOFF-PROMPT.md
+MECHANICS.md
+mechanics.json

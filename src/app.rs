@@ -1924,6 +1924,13 @@ fn settings_page(
                     ui.label("x");
                     ui.add(egui::DragValue::new(&mut s.out_h).range(32..=4320));
                     egui::ComboBox::from_id_salt("outres").selected_text("Presets").show_ui(ui, |ui| {
+                        for (w, h, name) in [(1920u32, 1080u32, "1080p"), (1280, 720, "720p"), (854, 480, "480p")] {
+                            if ui.button(format!("{w}x{h} ({name})")).clicked() {
+                                s.out_w = w;
+                                s.out_h = h;
+                            }
+                        }
+                        ui.separator();
                         for f in [1.0f32, 1.25, 4.0 / 3.0, 1.5, 5.0 / 3.0, 2.0, 2.5, 3.0] {
                             let (w, h) = (((s.base_w as f32 / f) as u32) & !1, ((s.base_h as f32 / f) as u32) & !1);
                             if ui.button(format!("{w}x{h}")).clicked() {
@@ -1936,7 +1943,7 @@ fn settings_page(
             });
             ui.end_row();
             ui.label("");
-            ui.label(egui::RichText::new("Lower output resolution = much less CPU. 1280x720 suits an i5 without a graphics card.").small().color(Color32::GRAY));
+            ui.label(egui::RichText::new("Any size up to 8K works. 1280x720 is the default because it is easy on the CPU; 1920x1080 uses about twice as much, so watch CPU in the status bar.").small().color(Color32::GRAY));
             ui.end_row();
             ui.label("Common FPS Values");
             ui.add_enabled_ui(!active, |ui| {
