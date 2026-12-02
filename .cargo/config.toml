@@ -1,0 +1,11 @@
+# The GNU Rust toolchain needs an import-library tool for the Windows crates. LLVM's is
+# installed on this PC, and its import libraries need LLVM's linker (GNU ld mislinks them,
+# which crashed the program at start-up), so link with LLVM's ld.lld directly, using the
+# MinGW startup files and libraries rustup bundles. GitHub's build uses MSVC instead.
+[target.x86_64-pc-windows-gnu]
+linker = "C:/Program Files/LLVM/bin/ld.lld.exe"
+rustflags = [
+    "-C", "dlltool=C:/Program Files/LLVM/bin/llvm-dlltool.exe",
+    "-C", "linker-flavor=ld.lld",
+    "-C", "link-self-contained=yes",
+]
