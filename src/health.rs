@@ -122,10 +122,9 @@ unsafe extern "system" fn native_crash(info: *const windows::Win32::System::Diag
     0 // EXCEPTION_CONTINUE_SEARCH: let Windows finish the normal crash handling
 }
 
-/// One line of usage numbers. Called by the window every 10 seconds.
-pub fn sample(cpu: f32, mem_mb: f32, fps: f32, render_ms: f32, late: u64, lagged: u64, dropped: u64, rec: bool, live: bool) {
+fn sample(cpu: f32, app: f32, mem_mb: f32, fps: f32, render_ms: f32, late: u64, lagged: u64, dropped: u64, rec: bool, live: bool) {
     let line = format!(
-        "cpu={cpu:.0}% mem={mem_mb:.0}MB fps={fps:.1} render={render_ms:.1}ms late={late} lagged={lagged} dropped={dropped}{}{}",
+        "cpu={cpu:.0}% app={app:.0}% mem={mem_mb:.0}MB fps={fps:.1} render={render_ms:.1}ms late={late} lagged={lagged} dropped={dropped}{}{}",
         if rec { " REC" } else { "" },
         if live { " LIVE" } else { "" }
     );
@@ -133,6 +132,54 @@ pub fn sample(cpu: f32, mem_mb: f32, fps: f32, render_ms: f32, late: u64, lagged
         *s = line.clone();
     }
     write_line(&line);
+}
+
+/// This program's own CPU time so far, in 100 ns units.
+fn process_time() -> u64 {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::FILETIME;
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        let (mut c, mut e, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+        if unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) }.is_ok() {
+            let v = |f: FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
+            return v(k) + v(u);
+        }
+    }
+    0
+}
+
+/// Writes a usage line every 10 seconds from its own thread, so the log keeps going while the
+/// window is minimised or stuck. `cpu` is the whole PC, `app` is this program (both as % of the PC).
+pub fn start_sampler(video: std::sync::Arc<crate::video::VideoState>, outputs: std::sync::Arc<crate::output::Outputs>) {
+    let _ = std::thread::Builder::new().name("health".into()).spawn(move || {
+        use std::sync::atomic::Ordering::Relaxed;
+        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) as f32;
+        let mut meter = crate::hotkeys::CpuMeter::new();
+        meter.sample();
+        let (mut last_proc, mut last_t) = (process_time(), std::time::Instant::now());
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            meter.sample();
+            let (p, t) = (process_time(), std::time::Instant::now());
+            let secs = t.duration_since(last_t).as_secs_f32().max(0.001);
+            let app = (p.saturating_sub(last_proc) as f32 / 1e7) / secs / cores * 100.0;
+            (last_proc, last_t) = (p, t);
+            let st = outputs.status();
+            sample(
+                meter.percent,
+                app,
+                crate::hotkeys::memory_mb(),
+                video.fps_x100.load(Relaxed) as f32 / 100.0,
+                video.render_us.load(Relaxed) as f32 / 1000.0,
+                video.late.load(Relaxed),
+                st.lagged,
+                st.dropped,
+                st.recording.is_some(),
+                st.streaming.is_some(),
+            );
+        }
+    });
 }
 
 pub fn note(text: &str) {

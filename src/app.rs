@@ -92,7 +92,6 @@ pub struct App {
     report: Option<String>,
     show_update: bool,
     upd: crate::update::Shared,
-    last_health: Instant,
     windows_cache: Vec<String>,
     cams_cache: Option<Vec<String>>,
     cpu: crate::hotkeys::CpuMeter,
@@ -124,6 +123,7 @@ impl App {
         let (tx, rx): (Sender<Action>, Receiver<Action>) = std::sync::mpsc::channel();
         if screenshot.is_none() {
             crate::hotkeys::start(hotkeys.clone(), tx, cc.egui_ctx.clone());
+            crate::health::start_sampler(video.clone(), outputs.clone());
         }
         App {
             coll,
@@ -156,7 +156,6 @@ impl App {
                 }
                 u
             },
-            last_health: Instant::now(),
             windows_cache: vec![],
             cams_cache: None,
             cpu: crate::hotkeys::CpuMeter::new(),
@@ -2027,22 +2026,6 @@ impl eframe::App for App {
             self.cpu.sample();
             self.mem = crate::hotkeys::memory_mb();
             self.last_sample = Instant::now();
-        }
-        if self.screenshot.is_none() && self.last_health.elapsed() >= Duration::from_secs(10) {
-            use std::sync::atomic::Ordering::Relaxed;
-            let v = &self.video;
-            crate::health::sample(
-                self.cpu.percent,
-                self.mem,
-                v.fps_x100.load(Relaxed) as f32 / 100.0,
-                v.render_us.load(Relaxed) as f32 / 1000.0,
-                v.late.load(Relaxed),
-                self.status.lagged,
-                self.status.dropped,
-                self.status.recording.is_some(),
-                self.status.streaming.is_some(),
-            );
-            self.last_health = Instant::now();
         }
         if matches!(*self.upd.lock().unwrap(), crate::update::State::Restarting) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);

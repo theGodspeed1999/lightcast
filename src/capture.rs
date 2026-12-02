@@ -265,7 +265,7 @@ mod win {
             let dib = self.dib.as_ref()?;
             unsafe {
                 let screen = GetDC(None);
-                let ok = BitBlt(dib.dc, 0, 0, w, h, Some(screen), m.x, m.y, SRCCOPY | CAPTUREBLT).is_ok();
+                let ok = BitBlt(dib.dc, 0, 0, w, h, Some(screen), m.x, m.y, SRCCOPY).is_ok();
                 ReleaseDC(None, screen);
                 if !ok {
                     return None;
