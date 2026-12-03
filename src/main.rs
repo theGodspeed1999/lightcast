@@ -17,10 +17,19 @@ use eframe::egui;
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    if let Some(v) = args.iter().position(|a| a == "--install-version").and_then(|i| args.get(i + 1)) {
+        health::init();
+        let r = update::headless_install(v);
+        health::note(&format!("install-version: {r}"));
+        health::clean_exit();
+        println!("{r}");
+        return Ok(());
+    }
     if args.iter().any(|a| a == "--self-update") {
         health::init();
         let r = update::headless();
         health::note(&format!("self-update: {r}"));
+        health::clean_exit();
         println!("{r}");
         return Ok(());
     }
@@ -31,6 +40,20 @@ fn main() -> eframe::Result<()> {
         .map(|p| app::Screenshot::new(p.into()));
 
     if screenshot.is_none() {
+        // After an update the old copy is still closing: wait for it before anything else.
+        let after_update = args.iter().position(|a| a == "--after-update").and_then(|i| args.get(i + 1)).and_then(|p| p.parse::<u32>().ok());
+        if let Some(pid) = after_update {
+            wait_for_exit(pid);
+        }
+        if !claim_single_instance(after_update.is_some()) {
+            health::note_standalone("second copy not started: Lightcast is already running");
+            rfd::MessageDialog::new()
+                .set_title("Lightcast")
+                .set_description("Lightcast is already running.")
+                .set_level(rfd::MessageLevel::Info)
+                .show();
+            return Ok(());
+        }
         health::init();
         update::cleanup();
     }
@@ -67,6 +90,37 @@ A graphics driver update may help. Details are in {}", health::log_path().displa
             .show();
     }
     r
+}
+
+/// Waits (at most 8 seconds) for the process that started this copy to exit.
+fn wait_for_exit(pid: u32) {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+        if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            WaitForSingleObject(h, 8000);
+            let _ = CloseHandle(h);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = pid;
+}
+
+/// Takes the "Lightcast is running" name. False when another copy already has it. A copy started by
+/// the updater never refuses: the old copy is on its way out.
+fn claim_single_instance(after_update: bool) -> bool {
+    #[cfg(windows)]
+    unsafe {
+        use windows::core::w;
+        use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+        use windows::Win32::System::Threading::CreateMutexW;
+        // The handle is kept open until the program ends.
+        if CreateMutexW(None, false, w!(r"Local\Lightcast.SingleInstance")).is_ok() && GetLastError() == ERROR_ALREADY_EXISTS {
+            return after_update;
+        }
+    }
+    true
 }
 
 /// The window and taskbar icon, from the same picture that is built into the exe.

@@ -126,17 +126,111 @@ fn exe_path() -> Result<PathBuf, String> {
 
 /// Removes the leftover from the last update. Call at start-up.
 pub fn cleanup() {
-    if let Ok(exe) = exe_path() {
-        let _ = std::fs::remove_file(exe.with_extension("old.exe"));
+    let Ok(exe) = exe_path() else { return };
+    // The previous program may still be closing for a second or two, so keep trying briefly.
+    std::thread::spawn(move || {
+        for _ in 0..20 {
+            let _ = std::fs::remove_file(exe.with_extension("new.exe"));
+            let old = exe.with_extension("old.exe");
+            if !old.exists() || std::fs::remove_file(&old).is_ok() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    });
+}
+
+/// One release of the program on GitHub.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Release {
+    pub version: String,
+    pub date: String,
+    pub url: String,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Versions {
+    Idle,
+    Loading,
+    Ready(Vec<Release>),
+    Failed(String),
+}
+
+pub type VersionsShared = Arc<Mutex<Versions>>;
+
+pub fn new_versions() -> VersionsShared {
+    Arc::new(Mutex::new(Versions::Idle))
+}
+
+/// Fetches the list of published versions (newest first), on a background thread.
+pub fn load_versions(v: &VersionsShared) {
+    {
+        let mut s = v.lock().unwrap();
+        if matches!(*s, Versions::Loading) {
+            return;
+        }
+        *s = Versions::Loading;
+    }
+    let v = v.clone();
+    std::thread::spawn(move || {
+        let r = fetch_all();
+        *v.lock().unwrap() = match r {
+            Ok(list) => Versions::Ready(list),
+            Err(e) => {
+                crate::health::note(&format!("version list failed: {e}"));
+                Versions::Failed(e)
+            }
+        };
+    });
+}
+
+fn fetch_all() -> Result<Vec<Release>, String> {
+    let url = format!("https://api.github.com/repos/{REPO}/releases?per_page=30");
+    let body = curl(&["--max-time", "20", "-H", "Accept: application/vnd.github+json", &url])?;
+    let v: serde_json::Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+    parse_releases(&v)
+}
+
+fn parse_releases(v: &serde_json::Value) -> Result<Vec<Release>, String> {
+    let mut list: Vec<Release> = v
+        .as_array()
+        .ok_or("unexpected answer from GitHub")?
+        .iter()
+        .filter(|r| r["draft"] != true && r["prerelease"] != true)
+        .filter_map(|r| {
+            let tag = r["tag_name"].as_str()?;
+            let asset = r["assets"].as_array()?.iter().find(|x| x["name"] == ASSET)?;
+            Some(Release {
+                version: tag.trim_start_matches(['v', 'V']).to_string(),
+                date: r["published_at"].as_str().unwrap_or("").chars().take(10).collect(),
+                url: asset["browser_download_url"].as_str()?.to_string(),
+                sha256: asset["digest"].as_str().unwrap_or("").trim_start_matches("sha256:").to_lowercase(),
+            })
+        })
+        .collect();
+    list.sort_by(|a, b| parse_version(&b.version).cmp(&parse_version(&a.version)));
+    Ok(list)
+}
+
+/// `lightcast --install-version 0.1.1`: install a chosen version without a window (for testing).
+pub fn headless_install(version: &str) -> String {
+    match fetch_all() {
+        Ok(list) => match list.iter().find(|r| r.version == version) {
+            Some(r) => match do_install(&r.url, &r.sha256) {
+                Ok(()) => format!("installed {version}"),
+                Err(e) => format!("install failed: {e}"),
+            },
+            None => format!("version {version} not found; have: {}", list.iter().map(|r| r.version.clone()).collect::<Vec<_>>().join(", ")),
+        },
+        Err(e) => format!("list failed: {e}"),
     }
 }
 
-/// Downloads the new program, checks it, swaps it in and starts it. On success the caller closes.
-pub fn install(state: &Shared) {
-    let (url, sha) = match &*state.lock().unwrap() {
-        State::Available { url, sha256, .. } => (url.clone(), sha256.clone()),
-        _ => return,
-    };
+/// Installs a chosen version (newer or older). The program that was running is renamed and
+/// deleted the next time Lightcast starts, so old copies never pile up.
+pub fn install_version(state: &Shared, url: String, sha: String, version: String) {
+    crate::health::tag("INSTALL", &format!("installing version {version} (from {})", crate::health::VERSION));
     *state.lock().unwrap() = State::Downloading;
     let state = state.clone();
     std::thread::spawn(move || {
@@ -171,13 +265,33 @@ fn do_install(url: &str, sha: &str) -> Result<(), String> {
         return Err(format!("cannot place the new program: {e}"));
     }
     crate::health::note("updated, restarting");
-    Command::new(&exe).spawn().map_err(|e| format!("updated, but could not restart: {e}"))?;
+    // The new copy waits for this one to exit before it takes the hotkeys and reads the log.
+    Command::new(&exe).arg("--after-update").arg(std::process::id().to_string()).spawn().map_err(|e| format!("updated, but could not restart: {e}"))?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lists_releases_newest_first_and_skips_unusable_ones() {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"[
+            {"tag_name":"v0.1.1","published_at":"2026-12-02T16:37:56Z","assets":[{"name":"lightcast.exe","browser_download_url":"https://x/1.1","digest":"sha256:AB"}]},
+            {"tag_name":"v0.10.0","published_at":"2026-12-05T00:00:00Z","assets":[{"name":"lightcast.exe","browser_download_url":"https://x/10","digest":"sha256:CD"}]},
+            {"tag_name":"v0.2.0","draft":true,"assets":[{"name":"lightcast.exe","browser_download_url":"https://x/2"}]},
+            {"tag_name":"v0.3.0-beta","prerelease":true,"assets":[{"name":"lightcast.exe","browser_download_url":"https://x/3"}]},
+            {"tag_name":"v0.0.9","assets":[{"name":"other.zip","browser_download_url":"https://x/9"}]}
+        ]"#,
+        )
+        .unwrap();
+        let list = parse_releases(&v).unwrap();
+        let names: Vec<&str> = list.iter().map(|r| r.version.as_str()).collect();
+        assert_eq!(names, ["0.10.0", "0.1.1"]);
+        assert_eq!(list[1].sha256, "ab");
+        assert_eq!(list[1].date, "2026-12-02");
+    }
+
     #[test]
     fn compares_versions() {
         assert!(is_newer("v0.2.0", "0.1.0"));

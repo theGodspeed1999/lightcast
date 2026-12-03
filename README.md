@@ -6,6 +6,16 @@ A lightweight screen recorder and live-streaming studio for Windows, built for P
 graphics card (tuned for an Intel Core i5 9th gen with 16 GB RAM). It keeps the everyday
 features of a full streaming studio and leaves out the heavy extras.
 
+## Download and install
+
+1. Open the [latest release](https://github.com/theGodspeed1999/lightcast/releases/latest) and download `lightcast.exe`.
+2. Put it in any folder and run it. There is no installer, and no extra runtime is needed.
+3. If ffmpeg is missing, Lightcast offers to download it for you (about 120 MB, checksum-checked).
+4. Later versions arrive from inside the app: **Help > Check for updates** lists every version, the newest is marked
+   recommended, and you can roll back to an older one. The copy you were using is deleted automatically.
+
+Windows 10 or 11, 64-bit. No graphics card is needed.
+
 ## Features
 
 - **Scenes and sources** — Display Capture, Window Capture, Video Capture Device (webcam),
@@ -69,3 +79,7 @@ quality settings, meter speed…) are listed with their sources in `MECHANICS.md
   without a clean exit. It holds no names, paths or stream keys.
 - **Help > Check for updates** (also checked at start-up) downloads the newest `lightcast.exe` from
   GitHub Releases, checks its SHA-256, replaces itself and restarts.
+
+## License
+
+MIT. Lightcast does not include ffmpeg; it uses a copy on your PC or offers to download one from gyan.dev, which has its own licence.

@@ -483,9 +483,38 @@ fn default_video_folder() -> String {
         .unwrap_or_else(|_| ".".into())
 }
 
+/// Set when a settings or scenes file existed but could not be read (a copy was kept as `.bad`).
+pub static LOAD_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn load<T: for<'de> Deserialize<'de>>(name: &str) -> Option<T> {
-    let text = std::fs::read_to_string(config_dir().join(name)).ok()?;
-    serde_json::from_str(&text).ok()
+    load_from(&config_dir(), name)
+}
+
+/// Reads `dir/name`. A file that is there but unreadable (newer version, hand edit) is copied to
+/// `name.bad` (or `name.bad-<time>` if that exists) so the defaults used instead never destroy it.
+fn load_from<T: for<'de> Deserialize<'de>>(dir: &std::path::Path, name: &str) -> Option<T> {
+    let path = dir.join(name);
+    let text = std::fs::read_to_string(&path).ok()?;
+    match serde_json::from_str(&text) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            LOAD_FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
+            let mut bad = dir.join(format!("{name}.bad"));
+            if bad.exists() {
+                let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                bad = dir.join(format!("{name}.bad-{t}"));
+            }
+            // Skip the copy when an identical .bad already exists (no pile-up).
+            let same = std::fs::read(dir.join(format!("{name}.bad"))).ok().as_deref() == Some(text.as_bytes());
+            let kept = same || std::fs::copy(&path, &bad).is_ok();
+            let e = format!("{:?} at line {} column {}", e.classify(), e.line(), e.column());
+            crate::health::tag(
+                "ERROR",
+                &format!("{name} could not be read ({e}); defaults are used and {}", if kept { "a copy was kept as a .bad file" } else { "the copy FAILED" }),
+            );
+            None
+        }
+    }
 }
 
 pub fn save<T: Serialize>(name: &str, value: &T) {
@@ -522,6 +551,26 @@ mod tests {
         assert_eq!(default_output_size(2560, 1440), (1280, 720));
         assert_eq!(default_output_size(1280, 720), (1280, 720));
         assert_eq!(default_output_size(1366, 768), (1092, 614));
+    }
+    #[test]
+    fn unreadable_file_is_kept_as_bad_copy() {
+        let dir = std::env::temp_dir().join(format!("lightcast-cfg-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("x.json"), "{ not json").unwrap();
+        assert!(load_from::<Settings>(&dir, "x.json").is_none());
+        assert_eq!(std::fs::read_to_string(dir.join("x.json.bad")).unwrap(), "{ not json");
+        // Same content again: no new copy.
+        assert!(load_from::<Settings>(&dir, "x.json").is_none());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        // Different bad content keeps the first copy and makes a new one.
+        std::fs::write(dir.join("x.json"), "{ other bad").unwrap();
+        assert!(load_from::<Settings>(&dir, "x.json").is_none());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
+        // A missing file is not an error and makes no copy.
+        assert!(load_from::<Settings>(&dir, "none.json").is_none());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
     fn crf_adjusts_for_resolution() {

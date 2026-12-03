@@ -54,7 +54,8 @@ pub fn parse(combo: &str) -> Option<(u32, u32)> {
             }
         }
     }
-    key.map(|k| (mods | 0x4000, k)) // 0x4000: don't repeat while held
+    // Shift alone is not enough (Shift+A would steal every capital A): needs Ctrl, Alt or Win, unless it is an F-key.
+    key.filter(|k| mods & 0xB != 0 || (0x70..=0x87).contains(k)).map(|k| (mods | 0x4000, k)) // 0x4000: don't repeat while held
 }
 
 /// Turns a key press into text like "Ctrl+Shift+F9". F-keys may stand alone; other keys need a
@@ -97,7 +98,7 @@ pub fn combo_from_keys(key: eframe::egui::Key, m: eframe::egui::Modifiers) -> Op
         }
     };
     let is_f = name.starts_with('F') && name[1..].parse::<u32>().is_ok();
-    if !m.ctrl && !m.alt && !m.shift && !is_f {
+    if !m.ctrl && !m.alt && !is_f {
         return None;
     }
     let mut out = String::new();
@@ -229,6 +230,12 @@ mod tests {
         assert_eq!(combo_from_keys(Key::R, Modifiers::NONE), None); // plain letters would hijack typing
         assert_eq!(combo_from_keys(Key::R, Modifiers { alt: true, ..Default::default() }).as_deref(), Some("Alt+R"));
         assert_eq!(combo_from_keys(Key::ArrowUp, Modifiers { ctrl: true, ..Default::default() }).as_deref(), Some("Ctrl+Up"));
+        let shift = Modifiers { shift: true, ..Default::default() };
+        assert_eq!(combo_from_keys(Key::A, shift), None); // Shift+letter would steal every capital letter
+        assert_eq!(combo_from_keys(Key::Num1, shift), None);
+        assert_eq!(combo_from_keys(Key::Comma, shift), None);
+        assert_eq!(combo_from_keys(Key::F9, shift).as_deref(), Some("Shift+F9"));
+        assert!(parse("Shift+A").is_none() && parse("A").is_none() && parse("Shift+F9").is_some() && parse("Win+A").is_some());
         assert!(parse("Ctrl+Comma").is_some() && parse("Ctrl+Backquote").is_some());
     }
 

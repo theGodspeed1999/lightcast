@@ -704,16 +704,39 @@ impl Encoder {
 }
 
 /// Start an ffmpeg that copies the TS stream into a file or to a server.
-fn start_remux(ffmpeg: &Path, args: Vec<String>, id: u64, max_backlog: usize) -> Result<(Sink, Arc<Mutex<Child>>), String> {
+fn start_remux(ffmpeg: &Path, args: Vec<String>, id: u64, max_backlog: usize) -> Result<(Sink, Arc<Mutex<Child>>, Arc<Mutex<String>>), String> {
     let mut child = ffmpeg_command(ffmpeg)
         .args(["-hide_banner", "-loglevel", "error", "-f", "mpegts", "-i", "pipe:0", "-map", "0", "-c", "copy"])
         .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("Couldn't start ffmpeg: {e}"))?;
     let stdin: ChildStdin = child.stdin.take().unwrap();
+    // ffmpeg's error text, kept so a failed file or stream can say why.
+    let err_text = Arc::new(Mutex::new(String::new()));
+    if let Some(stderr) = child.stderr.take() {
+        let et = err_text.clone();
+        std::thread::spawn(move || {
+            // Keep only the latest non-empty line, as it arrives (bounded memory).
+            let mut r = std::io::BufReader::new(stderr);
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                match std::io::BufRead::read_until(&mut r, b'\n', &mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let l = String::from_utf8_lossy(&buf);
+                        let l = l.trim();
+                        if !l.is_empty() {
+                            *et.lock().unwrap() = l.chars().take(300).collect();
+                        }
+                    }
+                }
+            }
+        });
+    }
     let queue = ByteQueue::new();
     let alive = Arc::new(AtomicBool::new(true));
     let child = Arc::new(Mutex::new(child));
@@ -728,7 +751,34 @@ fn start_remux(ffmpeg: &Path, args: Vec<String>, id: u64, max_backlog: usize) ->
         a.store(false, Ordering::Relaxed);
         drop(stdin); // ffmpeg finishes the file once its input closes
     });
-    Ok((Sink::new(id, queue, alive, max_backlog), child))
+    Ok((Sink::new(id, queue, alive, max_backlog), child, err_text))
+}
+
+/// The last line of ffmpeg's error text, as " (reason)" or nothing.
+fn last_error_line(err: &Arc<Mutex<String>>) -> String {
+    let e = err.lock().unwrap();
+    match e.trim().lines().last() {
+        Some(l) if !l.trim().is_empty() => format!(" ({})", redact_error(l.trim())),
+        _ => String::new(),
+    }
+}
+
+/// Hides URLs (stream keys) and file paths in an ffmpeg error line.
+/// Every token with "://", a slash, a backslash or a drive letter becomes a placeholder.
+fn redact_error(line: &str) -> String {
+    line.split_whitespace()
+        .map(|tok| {
+            let b = tok.as_bytes();
+            if tok.contains("://") {
+                "<url>"
+            } else if tok.contains('\\') || tok.starts_with('/') || tok.matches('/').count() >= 2 || (tok.contains('/') && tok.contains('.')) || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':') {
+                "<path>"
+            } else {
+                tok
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn file_args(format: RecFormat, path: &Path) -> Vec<String> {
@@ -762,6 +812,8 @@ struct Recording {
     own_encoder: bool,
     path: PathBuf,
     child: Arc<Mutex<Child>>,
+    alive: Arc<AtomicBool>,
+    err: Arc<Mutex<String>>,
     started: Instant,
     paused_at: Option<Instant>,
     paused_total: Duration,
@@ -773,8 +825,11 @@ struct Streaming {
     url: String,
     started: Instant,
     alive: Arc<AtomicBool>,
+    err: Arc<Mutex<String>>,
+    connected_at: Instant,
     dropped: Arc<AtomicU64>,
     retries: u32,
+    total_fails: u32,
     reconnect_at: Option<Instant>,
     user_stopping: bool,
 }
@@ -789,6 +844,8 @@ struct OutState {
     next_sink: u64,
     message: Option<(String, Instant)>,
     ffmpeg: Option<PathBuf>,
+    /// A failure found after the file was already closed (set by a helper thread, shown by tick).
+    late_error: Arc<Mutex<Option<String>>>,
 }
 
 pub struct Outputs {
@@ -889,7 +946,8 @@ impl Outputs {
         st.next_sink += 1;
         let id = st.next_sink;
         let own = s.rec_quality != RecQuality::Stream;
-        let (sink, child) = start_remux(&ff, file_args(s.rec_format, &path), id, 256 << 20)?;
+        let (sink, child, err) = start_remux(&ff, file_args(s.rec_format, &path), id, 256 << 20)?;
+        let alive = sink.alive.clone();
         if own {
             let codec: Vec<String> = match s.rec_quality {
                 RecQuality::Lossless => ["-preset", "ultrafast", "-qp", "0", "-pix_fmt", "yuv444p"].map(String::from).to_vec(),
@@ -915,6 +973,8 @@ impl Outputs {
             own_encoder: own,
             path,
             child,
+            alive,
+            err,
             started: Instant::now(),
             paused_at: None,
             paused_total: Duration::ZERO,
@@ -949,11 +1009,18 @@ impl Outputs {
         }
         let name = rec.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         Self::say(&mut st, format!("Recording saved: {name}"));
-        let child = rec.child;
+        let (child, err, path, late) = (rec.child, rec.err, rec.path, st.late_error.clone());
         std::thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(30);
             while Instant::now() < deadline {
-                if let Ok(Some(_)) = child.lock().unwrap().try_wait() {
+                let done = child.lock().unwrap().try_wait();
+                if let Ok(Some(status)) = done {
+                    std::thread::sleep(Duration::from_millis(200));
+                    if !status.success() || !path.is_file() {
+                        let msg = format!("Recording failed: the file could not be written{}", last_error_line(&err));
+                        crate::health::tag("ERROR", &msg);
+                        *late.lock().unwrap() = Some(msg);
+                    }
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(100));
@@ -1006,16 +1073,16 @@ impl Outputs {
         }
     }
 
-    fn open_stream_sink(st: &mut OutState, url: &str) -> Result<(u64, Arc<Mutex<Child>>, Arc<AtomicBool>, Arc<AtomicU64>), String> {
+    fn open_stream_sink(st: &mut OutState, url: &str) -> Result<(u64, Arc<Mutex<Child>>, Arc<AtomicBool>, Arc<AtomicU64>, Arc<Mutex<String>>), String> {
         let ff = st.ffmpeg.clone().ok_or("ffmpeg wasn't found.")?;
         st.next_sink += 1;
         let id = st.next_sink;
         let args = ["-bsf:a", "aac_adtstoasc", "-f", "flv", "-flvflags", "no_duration_filesize", url].map(String::from).to_vec();
         // About 4 seconds of data may back up before frames are dropped.
-        let (sink, child) = start_remux(&ff, args, id, 4 * 1024 * 1024)?;
+        let (sink, child, err) = start_remux(&ff, args, id, 4 * 1024 * 1024)?;
         let (alive, dropped) = (sink.alive.clone(), sink.dropped.clone());
         st.shared.as_ref().ok_or("encoder not running")?.add_sink(sink);
-        Ok((id, child, alive, dropped))
+        Ok((id, child, alive, dropped, err))
     }
 
     pub fn start_streaming(&self, s: &Settings) -> Result<(), String> {
@@ -1025,15 +1092,18 @@ impl Outputs {
             return Ok(());
         }
         Self::ensure_shared(&mut st, s)?;
-        let (sink, child, alive, dropped) = Self::open_stream_sink(&mut st, &url)?;
+        let (sink, child, alive, dropped, err) = Self::open_stream_sink(&mut st, &url)?;
         st.stream = Some(Streaming {
             sink,
             child,
             url,
             started: Instant::now(),
             alive,
+            err,
+            connected_at: Instant::now(),
             dropped,
             retries: 0,
+            total_fails: 0,
             reconnect_at: None,
             user_stopping: false,
         });
@@ -1099,13 +1169,20 @@ impl Outputs {
         let _ = std::fs::create_dir_all(&dir);
         let stem = format!("Replay {}", crate::config::format_filename(&s.filename_format));
         let path = unique_path(&dir, &stem, s.rec_format.ext());
-        let (sink, child) = start_remux(&ff, file_args(s.rec_format, &path), 0, usize::MAX)?;
+        let (sink, child, err) = start_remux(&ff, file_args(s.rec_format, &path), 0, usize::MAX)?;
         for c in chunks {
             sink.queue.push(c);
         }
         sink.queue.close();
+        let (late, saved) = (st.late_error.clone(), path.clone());
         std::thread::spawn(move || {
-            let _ = child.lock().unwrap().wait();
+            let status = child.lock().unwrap().wait();
+            std::thread::sleep(Duration::from_millis(200));
+            if !status.is_ok_and(|s| s.success()) || !saved.is_file() {
+                let msg = format!("Replay could not be saved{}", last_error_line(&err));
+                crate::health::tag("ERROR", &msg);
+                *late.lock().unwrap() = Some(msg);
+            }
         });
         Self::say(&mut st, format!("Replay saved: {}", path.file_name().unwrap_or_default().to_string_lossy()));
         Ok(())
@@ -1137,33 +1214,65 @@ impl Outputs {
         if st.rec.as_ref().is_some_and(|r| r.own_encoder) && st.own.is_none() {
             st.rec = None;
         }
+        // The file writer died (disk full, folder blocked, drive removed): stop REC and say so.
+        let rec_failed = st
+            .rec
+            .as_ref()
+            .is_some_and(|r| !r.alive.load(Ordering::Relaxed) || matches!(r.child.lock().unwrap().try_wait(), Ok(Some(_))));
+        if rec_failed {
+            let rec = st.rec.take().unwrap();
+            if rec.own_encoder {
+                if let Some(e) = st.own.take() {
+                    e.remove_sink(rec.sink);
+                    e.stop();
+                }
+            } else if let Some(e) = &st.shared {
+                e.remove_sink(rec.sink);
+            }
+            let msg = format!("Recording stopped: the file could not be written{}", last_error_line(&rec.err));
+            crate::health::tag("ERROR", &msg);
+            st.message = Some((msg, Instant::now()));
+        }
+        if let Some(msg) = st.late_error.lock().unwrap().take() {
+            st.message = Some((msg, Instant::now()));
+        }
         // Stream connection lost: try again after the retry delay, up to the retry limit.
         let mut reopen = None;
         if let Some(stream) = &mut st.stream {
             if !stream.alive.load(Ordering::Relaxed) && !stream.user_stopping {
                 match stream.reconnect_at {
-                    None if s.reconnect && stream.retries < s.max_retries => {
+                    None if s.reconnect && stream.retries < s.max_retries && stream.total_fails < s.max_retries.saturating_mul(3) => {
                         stream.retries += 1;
+                        stream.total_fails += 1;
                         stream.reconnect_at = Some(Instant::now() + Duration::from_secs(s.retry_delay as u64));
                     }
                     None => {
-                        st.message = Some(("Disconnected from the streaming server.".into(), Instant::now()));
+                        let why = last_error_line(&stream.err);
+                        let msg = format!("Disconnected from the streaming server after {} tries{why}.", stream.retries);
+                        crate::health::tag("ERROR", &msg);
+                        st.message = Some((msg, Instant::now()));
                         st.stream = None;
                     }
                     Some(t) if Instant::now() >= t => reopen = Some(stream.url.clone()),
                     Some(_) => {}
                 }
-            } else if stream.alive.load(Ordering::Relaxed) && stream.reconnect_at.is_none() && stream.started.elapsed().as_secs() > 10 {
+            } else if stream.alive.load(Ordering::Relaxed) && stream.reconnect_at.is_none() && stream.connected_at.elapsed().as_secs() > 10 {
                 stream.retries = 0;
+                // Total only resets after a long stable connection.
+                if stream.connected_at.elapsed().as_secs() > 60 {
+                    stream.total_fails = 0;
+                }
             }
         }
         if let Some(url) = reopen {
             match Self::open_stream_sink(st, &url) {
-                Ok((sink, child, alive, dropped)) => {
+                Ok((sink, child, alive, dropped, err)) => {
                     if let Some(stream) = &mut st.stream {
                         stream.sink = sink;
                         stream.child = child;
                         stream.alive = alive;
+                        stream.err = err;
+                        stream.connected_at = Instant::now();
                         stream.dropped = dropped;
                         stream.reconnect_at = None;
                     }
@@ -1218,6 +1327,16 @@ impl Outputs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redact_hides_urls_and_paths() {
+        let r = redact_error("rtmp://live.example.com/app/KEY123: I/O error");
+        assert_eq!(r, "<url> I/O error");
+        assert!(!r.contains("KEY123"));
+        let r = redact_error(r"D:\Clients\Acme\take1.mkv: No space left on device");
+        assert!(!r.contains("Acme") && r.ends_with("No space left on device"));
+        assert_eq!(redact_error("Broken pipe"), "Broken pipe");
+    }
 
     /// Records ~2 s of moving test pictures and silence with a pause in the middle, through the
     /// real ffmpeg pipeline. Skipped when ffmpeg isn't installed (as on the build server).

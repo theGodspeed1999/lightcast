@@ -122,10 +122,20 @@ fn run(id: u64, kind: SourceKind, shared: Arc<Shared>, env: WorkerEnv, stop: Arc
         SourceKind::Display { monitor, cursor } => {
             let mut cap = DisplayCapturer::new();
             let mut next = Instant::now();
+            let mut failed = false;
             while !stop.load(Ordering::Relaxed) {
                 match cap.grab(monitor, cursor) {
-                    Some(f) => shared.set_frame(id, f),
-                    None => shared.note(id, Some("Display can't be captured".into())),
+                    Some(f) => {
+                        if failed {
+                            shared.note(id, None);
+                            failed = false;
+                        }
+                        shared.set_frame(id, f);
+                    }
+                    None => {
+                        shared.note(id, Some("Display can't be captured".into()));
+                        failed = true;
+                    }
                 }
                 sleep_until(&mut next, period);
             }

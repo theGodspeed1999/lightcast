@@ -277,6 +277,15 @@ pub fn report_extract() -> (String, String) {
 "))
 }
 
+/// One line in the log from a copy that is not going to run (the log is not opened by `init`, so
+/// no START line is written and the next real start does not see an unclean exit).
+pub fn note_standalone(text: &str) {
+    if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(log_path()) {
+        *FILE.lock().unwrap() = Some(f);
+    }
+    note(text);
+}
+
 pub fn clean_exit() {
     write_line("EXIT clean");
 }

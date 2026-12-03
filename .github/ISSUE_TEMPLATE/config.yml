@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Easiest way to report a problem
+    url: https://github.com/theGodspeed1999/lightcast#problems-and-updates
+    about: In Lightcast open Help > Report a problem. It opens a pre-filled issue with your PC details and recent log.

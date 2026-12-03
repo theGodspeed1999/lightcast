@@ -116,7 +116,7 @@ fn find_device(host: &cpal::Host, name: &str, output: bool) -> Option<cpal::Devi
 }
 
 /// Open a capture stream. For an output device this records what it plays (loopback).
-fn open_stream(host: &cpal::Host, name: &str, output: bool, buf: Arc<AudioBuf>) -> Option<cpal::Stream> {
+fn open_stream(host: &cpal::Host, name: &str, output: bool, buf: Arc<AudioBuf>, failed: Arc<std::sync::atomic::AtomicBool>) -> Option<cpal::Stream> {
     let dev = find_device(host, name, output)?;
     let cfg = if output { dev.default_output_config().ok()? } else { dev.default_input_config().ok()? };
     let channels = cfg.channels() as usize;
@@ -134,7 +134,8 @@ fn open_stream(host: &cpal::Host, name: &str, output: bool, buf: Arc<AudioBuf>) 
         rs.process(&stereo, &mut out);
         buf.push(&out);
     };
-    let err = |_e| {};
+    // A stream error (device unplugged, default device changed) lets the mixer reopen the device.
+    let err = move |_e| failed.store(true, std::sync::atomic::Ordering::Relaxed);
     let config = cfg.config();
     let stream = match cfg.sample_format() {
         cpal::SampleFormat::F32 => dev
@@ -197,6 +198,8 @@ struct FilterState {
     gate_gain: f32,
     gate_hold: f32,
     env: f32,
+    /// The compressor's own level reading (the gate has `env`), so the two don't disturb each other.
+    comp_env: f32,
 }
 
 fn apply_filters(filters: &[AudioFilter], st: &mut FilterState, buf: &mut [f32]) {
@@ -234,9 +237,9 @@ fn apply_filters(filters: &[AudioFilter], st: &mut FilterState, buf: &mut [f32])
                 let ratio = ratio.max(1.0);
                 for fr in buf.chunks_exact_mut(2) {
                     let level = fr[0].abs().max(fr[1].abs());
-                    let coef = if level > st.env { dt / 0.006 } else { dt / 0.06 };
-                    st.env += (level - st.env) * coef.min(1.0);
-                    let over = to_db(st.env) - threshold_db;
+                    let coef = if level > st.comp_env { dt / 0.006 } else { dt / 0.06 };
+                    st.comp_env += (level - st.comp_env) * coef.min(1.0);
+                    let over = to_db(st.comp_env) - threshold_db;
                     let gain = if over > 0.0 { from_db(-over * (1.0 - 1.0 / ratio)) } else { 1.0 } * makeup;
                     fr[0] *= gain;
                     fr[1] *= gain;
@@ -299,7 +302,8 @@ fn mixer(
 ) {
     let host = cpal::default_host();
     // id -> (device key, stream). Streams live on this thread.
-    let mut streams: HashMap<u64, (SourceKind, Option<cpal::Stream>, Instant)> = HashMap::new();
+    let mut streams: HashMap<u64, (SourceKind, Option<cpal::Stream>, Arc<std::sync::atomic::AtomicBool>, Instant)> = HashMap::new();
+    let mut lost: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let mut fstate: HashMap<u64, FilterState> = HashMap::new();
     let start = Instant::now();
     let mut produced: u64 = 0;
@@ -312,19 +316,35 @@ fn mixer(
         let active = active_audio(&coll.lock().unwrap());
 
         // Open and close device streams to match.
-        streams.retain(|id, (k, _, _)| active.iter().any(|(i, kk, ..)| i == id && kk == k));
+        streams.retain(|id, (k, ..)| active.iter().any(|(i, kk, ..)| i == id && kk == k));
         for (id, kind, ..) in &active {
             let (name, output) = match kind {
                 SourceKind::AudioInput { device } => (device.clone(), false),
                 SourceKind::AudioOutput { device } => (device.clone(), true),
                 _ => continue,
             };
-            let retry = streams.get(id).map_or(true, |(_, s, t)| s.is_none() && t.elapsed().as_secs() >= 5);
+            // Not open yet, or it failed to open or its device went away: try again every 3 s.
+            let retry = streams
+                .get(id)
+                .map_or(true, |(_, s, f, t)| (s.is_none() || f.load(std::sync::atomic::Ordering::Relaxed)) && t.elapsed().as_secs() >= 3);
             if retry {
+                let replacing = streams.contains_key(id);
                 let buf = Arc::new(AudioBuf::default());
                 shared.audio.lock().unwrap().insert(*id, buf.clone());
-                let s = open_stream(&host, &name, output, buf);
-                streams.insert(*id, (kind.clone(), s, Instant::now()));
+                let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let s = open_stream(&host, &name, output, buf, failed.clone());
+                let ok = s.is_some();
+                streams.insert(*id, (kind.clone(), s, failed, Instant::now()));
+                let what = if output { "desktop audio" } else { "microphone" };
+                if !ok {
+                    if lost.insert(*id) {
+                        crate::health::note(&format!("{what} device not available; trying again every 3 s"));
+                    }
+                } else if lost.remove(id) {
+                    crate::health::note(&format!("{what} device opened again"));
+                } else if replacing {
+                    crate::health::note_once(&format!("{what} device error; reopening"));
+                }
             }
         }
 

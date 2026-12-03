@@ -99,6 +99,7 @@ pub struct App {
     /// Last size this program gave each media item, so only untouched items are refitted.
     fitted: std::collections::HashMap<u64, Transform>,
     show_update: bool,
+    vers: crate::update::VersionsShared,
     upd: crate::update::Shared,
     windows_cache: Vec<String>,
     cams_cache: Option<Vec<String>>,
@@ -175,6 +176,7 @@ impl App {
             },
             fitted: Default::default(),
             show_update: false,
+            vers: crate::update::new_versions(),
             upd: {
                 let u = crate::update::new();
                 if screenshot.is_none() {
@@ -594,6 +596,14 @@ impl App {
                                 it.id = c.new_id();
                             }
                             c.scenes.insert(i + 1, sc);
+                            // Keep the live and preview scenes the same scenes (they are kept by position).
+                            if c.program > i {
+                                c.program += 1;
+                            }
+                            if c.preview > i {
+                                c.preview += 1;
+                            }
+                            *self.video.transition.lock().unwrap() = None;
                             ui.close();
                         }
                         if ui.add_enabled(names.len() > 1, egui::Button::new("Remove")).clicked() {
@@ -1029,6 +1039,7 @@ impl App {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if let crate::update::State::Available { version, .. } = self.upd.lock().unwrap().clone() {
                     if ui.small_button(egui::RichText::new(format!("Update {version} available")).color(Color32::from_rgb(120, 200, 120))).clicked() {
+                        crate::update::load_versions(&self.vers);
                         self.show_update = true;
                     }
                     ui.separator();
@@ -1135,12 +1146,23 @@ impl App {
             return;
         }
         use egui::output::OutputEvent;
+        // Names that come from the person or the system: never written to the log.
+        let mut private: Vec<String> = self.windows_cache.clone();
+        private.extend(self.cams_cache.iter().flatten().cloned());
+        private.extend(self.audio.devices_in.lock().unwrap().iter().cloned());
+        private.extend(self.audio.devices_out.lock().unwrap().iter().cloned());
+        {
+            let c = self.coll.lock().unwrap();
+            private.extend(c.scenes.iter().map(|x| x.name.clone()));
+            private.extend(c.sources.iter().map(|x| x.name.clone()));
+        }
         ctx.output(|o| {
             for ev in &o.events {
                 if let OutputEvent::Clicked(i) | OutputEvent::DoubleClicked(i) = ev {
                     // Text boxes are skipped so nothing typed (like a stream key) can reach the log.
                     if !matches!(i.role, egui::Role::TextInput | egui::Role::MultilineTextInput) {
-                        crate::health::click(&format!("{:?}", i.role), i.label.as_deref().unwrap_or(""));
+                        let label = loggable_label(i.role, i.selected, i.label.as_deref().unwrap_or(""), &private);
+                        crate::health::click(&format!("{:?}", i.role), &label);
                     }
                 }
             }
@@ -1155,8 +1177,11 @@ impl App {
         let notes = {
             let n = self.shared.notes.lock().unwrap();
             let c = self.coll.lock().unwrap();
-            let mut v: Vec<String> =
-                n.iter().map(|(id, t)| format!("{}: {}", c.source(*id).map(|x| x.kind.label()).unwrap_or("?"), t)).collect();
+            // Only the text before the first ':' (the rest can hold file paths, window or device names).
+            let mut v: Vec<String> = n
+                .iter()
+                .map(|(id, t)| format!("{}: {}", c.source(*id).map(|x| x.kind.label()).unwrap_or("?"), t.split(':').next().unwrap_or("").trim()))
+                .collect();
             v.sort();
             v.join(" | ")
         };
@@ -1258,28 +1283,30 @@ impl App {
         if !self.show_update {
             return;
         }
-        use crate::update::State;
+        use crate::update::{State, Versions};
         let st = self.upd.lock().unwrap().clone();
+        let versions = self.vers.lock().unwrap().clone();
+        let busy = matches!(st, State::Downloading | State::Restarting);
+        let current = crate::health::VERSION;
         let mut open = true;
-        let mut install = false;
-        egui::Window::new("Updates").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
-            ui.label(format!("You have version {}.", crate::health::VERSION));
+        let mut pick: Option<crate::update::Release> = None;
+        egui::Window::new("Updates and versions").open(&mut open).collapsible(false).default_width(440.0).show(ctx, |ui| {
+            ui.label(format!("You have version {current}."));
             match &st {
                 State::Idle | State::Checking => {
                     ui.label("Checking for a newer version…");
                 }
                 State::UpToDate => {
-                    ui.label("You are up to date.");
+                    ui.label("You are on the newest version.");
                 }
                 State::Available { version, .. } => {
-                    ui.label(format!("Version {version} is available."));
-                    ui.label(egui::RichText::new("Recording and streaming stop while it installs. The program restarts by itself.").small().color(Color32::GRAY));
-                    if ui.add(egui::Button::new("Download and install").fill(ACCENT)).clicked() {
-                        install = true;
-                    }
+                    ui.label(egui::RichText::new(format!("Version {version} is available.")).color(Color32::from_rgb(120, 200, 120)));
                 }
                 State::Downloading => {
-                    ui.label("Downloading and checking the update…");
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Downloading and checking the version…");
+                    });
                 }
                 State::Restarting => {
                     ui.label("Restarting…");
@@ -1288,15 +1315,58 @@ impl App {
                     ui.label(egui::RichText::new(format!("! {e}")).color(Color32::from_rgb(255, 170, 60)));
                     if ui.button("Try again").clicked() {
                         crate::update::check(&self.upd);
+                        crate::update::load_versions(&self.vers);
                     }
                 }
             }
+            ui.separator();
+            ui.label(egui::RichText::new("All versions").strong());
+            ui.label(
+                egui::RichText::new("Pick any version to install it. Recording and streaming stop while it installs, the program restarts, and the copy you were using is deleted. Your settings and scenes are kept.")
+                    .small()
+                    .color(Color32::GRAY),
+            );
+            match &versions {
+                Versions::Idle | Versions::Loading => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Loading the list…");
+                    });
+                }
+                Versions::Failed(e) => {
+                    ui.label(egui::RichText::new(format!("! could not load the list: {e}")).color(Color32::from_rgb(255, 170, 60)));
+                }
+                Versions::Ready(list) => {
+                    egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                        for (i, r) in list.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(format!("v{}", r.version)).strong());
+                                ui.label(egui::RichText::new(&r.date).small().color(Color32::GRAY));
+                                if i == 0 {
+                                    ui.label(egui::RichText::new("recommended").small().color(Color32::from_rgb(120, 200, 120)));
+                                }
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if r.version == current {
+                                        ui.label(egui::RichText::new("installed").small().color(Color32::GRAY));
+                                    } else {
+                                        let older = crate::update::is_newer(current, &r.version);
+                                        let text = if older { "Roll back to this" } else { "Install" };
+                                        if ui.add_enabled(!busy, egui::Button::new(text)).clicked() {
+                                            pick = Some(r.clone());
+                                        }
+                                    }
+                                });
+                            });
+                        }
+                    });
+                }
+            }
         });
-        if install {
+        if let Some(r) = pick {
             if self.status.recording.is_some() || self.status.streaming.is_some() {
-                self.error = Some("Stop recording and streaming before updating.".into());
+                self.error = Some("Stop recording and streaming before changing version.".into());
             } else {
-                crate::update::install(&self.upd);
+                crate::update::install_version(&self.upd, r.url, r.sha256, r.version);
             }
         }
         if !open {
@@ -1328,7 +1398,7 @@ impl App {
         }
         let mut c = self.coll.lock().unwrap();
         match r {
-            Rename::Scene(i, n) if !n.trim().is_empty() && !c.scenes.iter().any(|s| s.name == n) => {
+            Rename::Scene(i, n) if !n.trim().is_empty() && !c.scenes.iter().enumerate().any(|(j, s)| j != i && s.name == n) => {
                 if let Some(s) = c.scenes.get_mut(i) {
                     s.name = n;
                 }
@@ -2199,6 +2269,10 @@ fn style(ctx: &egui::Context) {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // "Press keys..." only makes sense while the Hotkeys page is showing; clear it otherwise.
+        if !matches!(&self.settings_edit, Some((_, Page::Hotkeys))) {
+            ctx.data_mut(|d| d.remove::<Action>(hk_id("hk_capture")));
+        }
         let capturing_hotkey = ctx.data(|d| d.get_temp::<Action>(hk_id("hk_capture"))).is_some();
         while let Ok(a) = self.hotkey_rx.try_recv() {
             // While a new hotkey is being recorded, pressing keys must not trigger actions.
@@ -2271,6 +2345,7 @@ impl eframe::App for App {
                     }
                     if ui.button("Check for updates").clicked() {
                         crate::update::check(&self.upd);
+                        crate::update::load_versions(&self.vers);
                         self.show_update = true;
                         ui.close();
                     }
@@ -2342,7 +2417,10 @@ impl eframe::App for App {
             crate::health::clean_exit();
         }
         self.outputs.shutdown();
-        if self.screenshot.is_none() {
+        // After an unreadable file was replaced by defaults, leave the files alone until something changed.
+        let untouched = crate::config::LOAD_FAILED.load(std::sync::atomic::Ordering::Relaxed)
+            && save_text(&self.s(), &self.coll.lock().unwrap()) == self.last_saved;
+        if self.screenshot.is_none() && !untouched {
             save("settings.json", &self.s());
             save("scenes.json", &*self.coll.lock().unwrap());
         }
@@ -2364,26 +2442,69 @@ fn pct(s: &str) -> String {
 }
 
 /// A new-issue page on GitHub with the description and the end of the health log filled in.
-/// (The address has a length limit, so only the most recent lines are included.)
+/// (The address has a length limit, so the text is shrunk until the whole address fits.)
 fn issue_url(what: &str) -> String {
     let (sys, bad) = crate::health::report_extract();
-    let mut log = crate::health::tail(25);
-    while pct(&log).len() > 2600 {
-        match log.find('\n') {
-            Some(i) => log = log[i + 1..].to_string(),
-            None => break,
+    build_issue_url(what, &sys, &bad, &crate::health::tail(25))
+}
+
+/// GitHub refuses new-issue addresses of about 8,000 characters; stay well under that.
+const MAX_URL: usize = 7000;
+
+fn build_issue_url(what: &str, sys: &str, bad: &str, log: &str) -> String {
+    let cap = |t: &str, n: usize| t.chars().take(n).collect::<String>();
+    let mut what = cap(what.trim(), 1500);
+    let sys = cap(&sys.lines().map(|l| cap(l, 120)).collect::<Vec<_>>().join("
+"), 600);
+    let mut bad: Vec<String> = bad.lines().map(|l| cap(l, 200)).collect();
+    let mut log: Vec<String> = log.lines().map(|l| cap(l, 200)).collect();
+    loop {
+        let body = format!(
+            "**What happened**
+{}
+
+**Version** {}
+
+**This PC**
+```
+{}
+```
+
+**Problems this session**
+```
+{}
+```
+
+**Health log (last lines)**
+```
+{}
+```
+",
+            if what.is_empty() { "(please describe)" } else { &what },
+            crate::health::VERSION,
+            sys,
+            if bad.is_empty() { "(none logged)".to_string() } else { bad.join("
+") },
+            log.join("
+")
+        );
+        let url = format!("https://github.com/{}/issues/new?title={}&body={}", crate::update::REPO, pct("Problem report"), pct(&body));
+        if url.len() <= MAX_URL {
+            return url;
+        }
+        // Shrink in this order: the description (down to 300 characters), the problem lines, the log, then the rest.
+        if what.chars().count() > 300 {
+            what = cap(&what, (what.chars().count() / 2).max(300));
+        } else if !bad.is_empty() {
+            bad.remove(0);
+        } else if !log.is_empty() {
+            log.remove(0);
+        } else if !what.is_empty() {
+            what = cap(&what, what.chars().count() / 2);
+        } else {
+            return url;
         }
     }
-    let what: String = what.trim().chars().take(1500).collect();
-    let body = format!(
-        "**What happened**\n{}\n\n**Version** {}\n\n**This PC**\n```\n{}\n```\n\n**Problems this session**\n```\n{}\n```\n\n**Health log (last lines)**\n```\n{}\n```\n",
-        if what.is_empty() { "(please describe)" } else { &what },
-        crate::health::VERSION,
-        sys,
-        if bad.is_empty() { "(none logged)" } else { &bad },
-        log
-    );
-    format!("https://github.com/{}/issues/new?title={}&body={}", crate::update::REPO, pct("Problem report"), pct(&body))
 }
 
 fn open_url(url: &str) {
@@ -2393,6 +2514,18 @@ fn open_url(url: &str) {
 #[allow(deprecated)]
 fn hk_id(name: &str) -> egui::Id {
     egui::Id::new(name)
+}
+
+/// The label to put in the health log for a click. Only plain buttons and menu items keep their
+/// text, and only when it is not a scene, source, window or device name; everything else (lists,
+/// combo boxes, check boxes) logs just its kind, because its text can come from the person or the PC.
+fn loggable_label(role: egui::Role, selected: Option<bool>, label: &str, private: &[String]) -> String {
+    let plain = matches!(role, egui::Role::Button | egui::Role::MenuItem) && selected.is_none();
+    let named = private.iter().any(|n| {
+        let n = n.trim();
+        !n.is_empty() && (label == n || (n.chars().count() >= 3 && label.contains(n)))
+    });
+    if plain && !named { label.to_string() } else { String::new() }
 }
 
 /// Names (and, for harmless values, the new values) of the settings that changed, for the log.
@@ -2418,6 +2551,37 @@ fn changed_settings(old: &Settings, new: &Settings) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn problem_report_link_always_fits() {
+        let tamil: String = "த".repeat(1500);
+        let long_bad = (0..12).map(|i| format!("NOTE ffmpeg stopped, last output {i}: {}", "x".repeat(900))).collect::<Vec<_>>().join("
+");
+        let log = (0..25).map(|i| format!("line {i} {}", "y".repeat(300))).collect::<Vec<_>>().join("
+");
+        let sys = (0..20).map(|_| "SYS cpu=\"something long\" ".repeat(10)).collect::<Vec<_>>().join("
+");
+        for (w, b, l) in [("", "", ""), (tamil.as_str(), "", log.as_str()), ("", long_bad.as_str(), log.as_str()), (tamil.as_str(), long_bad.as_str(), log.as_str())] {
+            let url = build_issue_url(w, &sys, b, l);
+            assert!(url.len() <= MAX_URL, "{} chars", url.len());
+            assert!(url.starts_with("https://github.com/"));
+        }
+        // Short input is kept whole.
+        assert!(build_issue_url("it broke", "", "", "").contains("it%20broke"));
+    }
+
+    #[test]
+    fn click_labels_hide_names() {
+        let private = vec!["Inbox - mail".to_string(), "Mic".to_string()];
+        let l = |role, sel, label: &str| loggable_label(role, sel, label, &private);
+        assert_eq!(l(egui::Role::Button, None, "Start Recording"), "Start Recording");
+        assert_eq!(l(egui::Role::MenuItem, None, "Duplicate"), "Duplicate");
+        assert_eq!(l(egui::Role::Button, None, "Inbox - mail"), "");
+        assert_eq!(l(egui::Role::Button, None, "Inbox - mail  (live)"), "");
+        assert_eq!(l(egui::Role::Button, None, "Mic"), "");
+        assert_eq!(l(egui::Role::Button, Some(true), "Scene 1"), "");
+        assert_eq!(l(egui::Role::ComboBox, None, "Ibbu's AirPods"), "");
+    }
 
     /// The health log relies on egui reporting clicks with their label; check that it does.
     #[test]
