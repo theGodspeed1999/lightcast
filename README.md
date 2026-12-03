@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo.png" alt="Lightcast" width="240"></p>
+
 # Lightcast
 
 A lightweight screen recorder and live-streaming studio for Windows, built for PCs without a

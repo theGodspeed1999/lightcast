@@ -90,6 +90,7 @@ pub struct App {
     show_stats: bool,
     show_about: bool,
     report: Option<String>,
+    logo: egui::TextureHandle,
     /// Last size this program gave each media item, so only untouched items are refitted.
     fitted: std::collections::HashMap<u64, Transform>,
     show_update: bool,
@@ -150,6 +151,11 @@ impl App {
             show_stats: false,
             show_about: false,
             report: None,
+            logo: {
+                let img = image::load_from_memory(include_bytes!("../assets/icon.png")).expect("icon.png").into_rgba8();
+                let size = [img.width() as usize, img.height() as usize];
+                cc.egui_ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()), Default::default())
+            },
             fitted: Default::default(),
             show_update: false,
             upd: {
@@ -1088,7 +1094,10 @@ impl App {
         if self.show_about {
             let mut open = true;
             egui::Window::new("About").open(&mut open).collapsible(false).show(ctx, |ui| {
-                ui.heading(format!("Lightcast {}", crate::health::VERSION));
+                ui.horizontal(|ui| {
+                    ui.add(egui::Image::new(&self.logo).fit_to_exact_size(Vec2::splat(48.0)).corner_radius(8.0));
+                    ui.heading(format!("Lightcast {}", crate::health::VERSION));
+                });
                 ui.label("A lightweight recorder and streaming studio.");
                 ui.label("Scenes, sources, audio mixer, recording, streaming, replay buffer and studio mode,");
                 ui.label("tuned for computers without a graphics card (x264 on the CPU).");
