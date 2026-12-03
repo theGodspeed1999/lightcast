@@ -1,6 +1,7 @@
 //! Tiny health log: one text file, one line every 10 seconds (CPU, memory, frames), plus a note
 //! when the program panics, hits a native crash, or the last run ended without a clean exit.
-//! No personal data is written (no paths, names or stream keys). Kept to ~200 KB by rotation.
+//! No personal data is written (no paths, names or stream keys). Kept to about 512 KB by rotating
+//! at start-up.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -32,6 +33,43 @@ fn stamp() -> String {
     let mo = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + if mo <= 2 { 1 } else { 0 };
     format!("{y:04}-{mo:02}-{d:02} {h:02}:{m:02}:{s:02}Z")
+}
+
+/// Seconds since 1970 of a log line's "YYYY-MM-DD HH:MM:SSZ" stamp.
+fn parse_stamp(line: &str) -> Option<u64> {
+    let s = line.get(..20)?;
+    if !s.ends_with('Z') {
+        return None;
+    }
+    let n = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
+    let (y, mo, d, h, mi, se) = (n(0..4)?, n(5..7)?, n(8..10)?, n(11..13)?, n(14..16)?, n(17..19)?);
+    // Days since 1970-01-01 from a civil date (the inverse of `stamp`).
+    let y2 = if mo <= 2 { y - 1 } else { y };
+    let era = y2.div_euclid(400);
+    let yoe = y2 - era * 400;
+    let doy = (153 * (if mo > 2 { mo - 3 } else { mo + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    u64::try_from(days * 86400 + h * 3600 + mi * 60 + se).ok()
+}
+
+/// When Windows last started, in seconds since 1970.
+fn boot_time() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        let up = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() } / 1000;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+        return Some(now.saturating_sub(up));
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
+/// Opens the log for writing without a START line.
+fn attach() {
+    if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(log_path()) {
+        *FILE.lock().unwrap() = Some(f);
+    }
 }
 
 fn write_line(line: &str) {
@@ -77,15 +115,19 @@ pub fn init() {
     if std::fs::metadata(&path).map(|m| m.len() > MAX_BYTES).unwrap_or(false) {
         let _ = std::fs::rename(&path, path.with_extension("old"));
     }
-    let previous_clean = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|t| t.lines().rev().find(|l| l.contains(" START ") || l.contains(" EXIT ")).map(|l| l.contains(" EXIT ")))
-        .unwrap_or(true);
-    if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        *FILE.lock().unwrap() = Some(f);
-    }
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let previous_clean = text.lines().rev().find(|l| l.contains(" START ") || l.contains(" EXIT ")).map(|l| l.contains(" EXIT ")).unwrap_or(true);
+    attach();
     if !previous_clean {
-        write_line("NOTE previous run ended without a clean exit (crash, freeze, kill or power loss)");
+        // A run cut short by Windows shutting down or restarting is not a crash: its last line is
+        // older than this start of Windows.
+        let last = text.lines().rev().find_map(parse_stamp);
+        let booted = boot_time();
+        if matches!((last, booted), (Some(l), Some(b)) if l < b) {
+            write_line("NOTE previous run was still open when the PC shut down or restarted (not a crash)");
+        } else {
+            write_line("NOTE previous run ended without a clean exit (crash, freeze, or closed from Task Manager)");
+        }
     }
     write_line(&format!("START v{VERSION} {}", system_line()));
 
@@ -280,10 +322,14 @@ pub fn report_extract() -> (String, String) {
 /// One line in the log from a copy that is not going to run (the log is not opened by `init`, so
 /// no START line is written and the next real start does not see an unclean exit).
 pub fn note_standalone(text: &str) {
-    if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(log_path()) {
-        *FILE.lock().unwrap() = Some(f);
-    }
+    attach();
     note(text);
+}
+
+/// For runs without a window (--self-update, --install-version): their notes go in the log, but no
+/// START/EXIT lines, which would hide whether a window running at the same time closed cleanly.
+pub fn attach_quietly() {
+    attach();
 }
 
 pub fn clean_exit() {
@@ -295,4 +341,17 @@ pub fn tail(n: usize) -> String {
     let t = std::fs::read_to_string(log_path()).unwrap_or_default();
     let lines: Vec<&str> = t.lines().collect();
     lines[lines.len().saturating_sub(n)..].join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn reads_back_its_own_time_stamps() {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let line = format!("{} START v1", super::stamp());
+        let back = super::parse_stamp(&line).unwrap();
+        assert!(back.abs_diff(now) <= 1, "{back} vs {now}");
+        assert_eq!(super::parse_stamp("2024-02-29 12:00:00Z NOTE x"), Some(1709208000));
+        assert_eq!(super::parse_stamp("not a stamp at all here"), None);
+    }
 }

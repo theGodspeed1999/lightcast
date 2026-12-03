@@ -42,13 +42,21 @@ impl AudioBuf {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub struct Meter {
     /// Displayed peak per channel in dB (falls slowly).
     pub peak: [f32; 2],
     /// Highest peak in the last few seconds.
     pub hold: [f32; 2],
     hold_time: [f32; 2],
+}
+
+impl Default for Meter {
+    /// Silent: a new meter starts empty instead of full and falling.
+    fn default() -> Self {
+        let silent = METER_MIN_DB - 1.0;
+        Meter { peak: [silent; 2], hold: [silent; 2], hold_time: [0.0; 2] }
+    }
 }
 
 pub struct AudioState {

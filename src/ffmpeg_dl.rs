@@ -72,13 +72,21 @@ fn run(state: &Shared) -> Result<(), String> {
     let _ = std::fs::remove_dir_all(&unpack);
 
     step(state, "Downloading ffmpeg (about 120 MB)…");
-    run_cmd(
+    // A failed or cut-off download leaves no half file behind.
+    let r = run_cmd(
         Command::new("curl.exe").args(["-fsSL", "--retry", "2", "--max-time", "1800", "-A", "Lightcast-installer", "-o"]).arg(&zip).arg(ZIP_URL),
         "download",
-    )?;
+    );
+    if r.is_err() {
+        let _ = std::fs::remove_file(&zip);
+    }
+    r?;
 
     step(state, "Checking the download…");
-    let want = run_cmd(Command::new("curl.exe").args(["-fsSL", "--max-time", "30", "-A", "Lightcast-installer", &format!("{ZIP_URL}.sha256")]), "checksum download")?;
+    let want = run_cmd(Command::new("curl.exe").args(["-fsSL", "--max-time", "30", "-A", "Lightcast-installer", &format!("{ZIP_URL}.sha256")]), "checksum download")
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&zip);
+        })?;
     let want = String::from_utf8_lossy(&want).split_whitespace().next().unwrap_or("").to_lowercase();
     if want.len() != 64 {
         let _ = std::fs::remove_file(&zip);
@@ -91,11 +99,13 @@ fn run(state: &Shared) -> Result<(), String> {
 
     step(state, "Unpacking…");
     std::fs::create_dir_all(&unpack).map_err(|e| e.to_string())?;
-    run_cmd(Command::new("tar.exe").arg("-xf").arg(&zip).arg("-C").arg(&unpack), "unpack")?;
-    let exe = find_exe(&unpack, 0).ok_or("ffmpeg.exe was not inside the download")?;
-    std::fs::copy(&exe, dir.join("ffmpeg.exe")).map_err(|e| format!("cannot save ffmpeg.exe: {e}"))?;
+    let placed = run_cmd(Command::new("tar.exe").arg("-xf").arg(&zip).arg("-C").arg(&unpack), "unpack").and_then(|_| {
+        let exe = find_exe(&unpack, 0).ok_or("ffmpeg.exe was not inside the download")?;
+        std::fs::copy(&exe, dir.join("ffmpeg.exe")).map_err(|e| format!("cannot save ffmpeg.exe: {e}"))
+    });
     let _ = std::fs::remove_dir_all(&unpack);
     let _ = std::fs::remove_file(&zip);
+    placed?;
 
     run_cmd(Command::new(dir.join("ffmpeg.exe")).arg("-version"), "test run")?;
     Ok(())

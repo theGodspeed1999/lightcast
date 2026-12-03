@@ -324,13 +324,13 @@ fn draw_item(
     let (mut l, mut t, mut r, mut b) = (0u32, 0u32, 0u32, 0u32);
     for fl in filters {
         if let VideoFilter::Crop { left, top, right, bottom } = fl {
-            l += left;
-            t += top;
-            r += right;
-            b += bottom;
+            l = l.saturating_add(*left);
+            t = t.saturating_add(*top);
+            r = r.saturating_add(*right);
+            b = b.saturating_add(*bottom);
         }
     }
-    if l + r >= f.w || t + b >= f.h {
+    if l.saturating_add(r) >= f.w || t.saturating_add(b) >= f.h {
         return;
     }
     let (cropw, croph) = ((f.w - l - r) as f32, (f.h - t - b) as f32);

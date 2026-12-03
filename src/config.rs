@@ -447,6 +447,19 @@ impl Settings {
         self.hotkeys = Action::default_hotkeys();
     }
     pub fn sanitize(&mut self) {
+        // Hotkeys saved by older versions (a plain letter, or Shift + a letter) are no longer
+        // allowed, so they would silently do nothing: put those actions back on their defaults.
+        for i in 0..self.hotkeys.len() {
+            let (a, k) = self.hotkeys[i].clone();
+            if k.trim().is_empty() || crate::hotkeys::parse(&k).is_some() {
+                continue;
+            }
+            let default = a.default_key();
+            let taken = self.hotkeys.iter().any(|(x, y)| *x != a && y.eq_ignore_ascii_case(default));
+            crate::health::note(&format!("hotkey for {a:?} was not usable; {}", if taken { "cleared" } else { "restored to its default" }));
+            self.hotkeys[i].1 = if taken { String::new() } else { default.to_string() };
+        }
+        self.hotkeys.retain(|(_, k)| !k.is_empty());
         self.base_w = self.base_w.clamp(32, 7680) & !1;
         self.base_h = self.base_h.clamp(32, 4320) & !1;
         self.out_w = self.out_w.clamp(32, 7680) & !1;

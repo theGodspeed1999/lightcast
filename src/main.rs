@@ -18,18 +18,16 @@ use eframe::egui;
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if let Some(v) = args.iter().position(|a| a == "--install-version").and_then(|i| args.get(i + 1)) {
-        health::init();
+        health::attach_quietly();
         let r = update::headless_install(v);
         health::note(&format!("install-version: {r}"));
-        health::clean_exit();
         println!("{r}");
         return Ok(());
     }
     if args.iter().any(|a| a == "--self-update") {
-        health::init();
+        health::attach_quietly();
         let r = update::headless();
         health::note(&format!("self-update: {r}"));
-        health::clean_exit();
         println!("{r}");
         return Ok(());
     }
@@ -113,10 +111,15 @@ fn claim_single_instance(after_update: bool) -> bool {
     #[cfg(windows)]
     unsafe {
         use windows::core::w;
-        use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+        use windows::Win32::Foundation::{GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS};
         use windows::Win32::System::Threading::CreateMutexW;
         // The handle is kept open until the program ends.
-        if CreateMutexW(None, false, w!(r"Local\Lightcast.SingleInstance")).is_ok() && GetLastError() == ERROR_ALREADY_EXISTS {
+        let running = match CreateMutexW(None, false, w!(r"Local\Lightcast.SingleInstance")) {
+            Ok(_) => GetLastError() == ERROR_ALREADY_EXISTS,
+            // A copy running as administrator owns the name, and this one may not open it.
+            Err(e) => e.code() == ERROR_ACCESS_DENIED.to_hresult(),
+        };
+        if running {
             return after_update;
         }
     }

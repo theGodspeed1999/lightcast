@@ -215,6 +215,9 @@ impl ByteQueue {
         self.q.lock().unwrap().2 = true;
         self.cv.notify_all();
     }
+    fn is_closed(&self) -> bool {
+        self.q.lock().unwrap().2
+    }
     fn pop(&self) -> Option<Vec<u8>> {
         let mut g = self.q.lock().unwrap();
         loop {
@@ -594,13 +597,23 @@ impl Encoder {
         });
         let aq = audio.clone();
         std::thread::spawn(move || {
-            let _ = listener.set_nonblocking(false);
-            if let Ok((mut sock, _)) = listener.accept() {
-                let _ = sock.set_nodelay(true);
-                while let Some(b) = aq.pop() {
-                    if sock.write_all(&b).is_err() {
-                        return;
+            // Wait for ffmpeg to connect, but give up when the encoder is stopped first (for
+            // example when ffmpeg failed to start), so this thread doesn't wait for ever.
+            let _ = listener.set_nonblocking(true);
+            let mut sock = loop {
+                match listener.accept() {
+                    Ok((sock, _)) => break sock,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && !aq.is_closed() => {
+                        std::thread::sleep(Duration::from_millis(20));
                     }
+                    Err(_) => return,
+                }
+            };
+            let _ = sock.set_nonblocking(false);
+            let _ = sock.set_nodelay(true);
+            while let Some(b) = aq.pop() {
+                if sock.write_all(&b).is_err() {
+                    return;
                 }
             }
         });
@@ -961,11 +974,21 @@ impl Outputs {
                 ],
             };
             // 96 kbps per channel, like the original.
-            let enc = Encoder::start(&ff, s, codec, 96 * 2)?;
+            let enc = match Encoder::start(&ff, s, codec, 96 * 2) {
+                Ok(e) => e,
+                Err(e) => {
+                    // Let the file writer end instead of waiting for input for ever.
+                    sink.queue.close();
+                    return Err(e);
+                }
+            };
             enc.add_sink(sink);
             st.own = Some(enc);
         } else {
-            Self::ensure_shared(&mut st, s)?;
+            if let Err(e) = Self::ensure_shared(&mut st, s) {
+                sink.queue.close();
+                return Err(e);
+            }
             st.shared.as_ref().unwrap().add_sink(sink);
         }
         st.rec = Some(Recording {
@@ -987,7 +1010,8 @@ impl Outputs {
         let Some(rec) = st.rec.take() else { return };
         if rec.own_encoder {
             if let Some(e) = st.own.take() {
-                e.remove_sink(rec.sink);
+                // Only stop the encoder: it still holds about a second of pictures, and when it
+                // ends its reader closes the file after writing them.
                 e.stop();
             }
         } else if let Some(e) = &st.shared {
@@ -1248,7 +1272,12 @@ impl Outputs {
                     }
                     None => {
                         let why = last_error_line(&stream.err);
-                        let msg = format!("Disconnected from the streaming server after {} tries{why}.", stream.retries);
+                        let msg = match stream.total_fails {
+                            0 if !s.reconnect => format!("Disconnected from the streaming server (automatic reconnect is off){why}."),
+                            0 => format!("Disconnected from the streaming server{why}."),
+                            1 => format!("Disconnected from the streaming server after 1 try to reconnect{why}."),
+                            n => format!("Disconnected from the streaming server after {n} tries to reconnect{why}."),
+                        };
                         crate::health::tag("ERROR", &msg);
                         st.message = Some((msg, Instant::now()));
                         st.stream = None;
@@ -1383,6 +1412,47 @@ mod tests {
         let secs: f64 = d.rsplit(':').next().and_then(|x| x.parse().ok()).unwrap_or(0.0);
         assert!((1.6..=2.4).contains(&secs), "duration {d}");
         o.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A recording with its own encoder (High quality) keeps its last second when stopped: the
+    /// file is closed only after the encoder has given out the pictures it was holding.
+    #[test]
+    fn own_quality_recording_keeps_its_end() {
+        let Some(ff) = find_ffmpeg("") else { return };
+        let dir = std::env::temp_dir().join(format!("lightcast-test-own-{}", std::process::id()));
+        let s = Settings {
+            out_w: 320,
+            out_h: 180,
+            fps: 30,
+            rec_path: dir.to_string_lossy().into_owned(),
+            rec_format: RecFormat::Mkv,
+            rec_quality: RecQuality::HQ,
+            ..Settings::default()
+        };
+        let o = Outputs::new(&s);
+        o.start_recording(&s).expect("recording starts");
+        let silence = vec![0u8; 1600 * 4];
+        for i in 0..60u32 {
+            let mut f = Frame::new(320, 180, true);
+            for (n, px) in f.data.chunks_exact_mut(4).enumerate() {
+                px.copy_from_slice(&[(n as u32 + i * 4) as u8, 80, 160, 255]);
+            }
+            o.push_video(&Arc::new(f));
+            o.push_audio(&silence);
+            std::thread::sleep(Duration::from_millis(33));
+        }
+        o.stop_recording();
+        std::thread::sleep(Duration::from_secs(3));
+        let file = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).next().expect("a file");
+        let out = ffmpeg_command(&ff).args(["-hide_banner", "-i"]).arg(&file).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stderr).to_string();
+        let d = text.split("Duration: ").nth(1).and_then(|t| t.get(..11)).unwrap_or("");
+        let secs: f64 = d.rsplit(':').next().and_then(|x| x.parse().ok()).unwrap_or(0.0);
+        // 60 pictures at 30 fps: 2 s. Before the fix about 1 s went missing.
+        assert!(secs >= 1.7, "duration {d}");
+        o.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
     fn fanout_waits_for_keyframe() {

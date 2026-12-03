@@ -88,6 +88,12 @@ pub struct App {
     transform: Option<u64>,
     rename: Option<Rename>,
     confirm_stop_stream: bool,
+    confirm_start_stream: bool,
+    confirm_stop_record: bool,
+    /// Asking whether to quit while recording, streaming or holding a replay.
+    confirm_quit: bool,
+    /// Closing is allowed without asking (the person said yes, or an update restarts the program).
+    quit_ok: bool,
     show_stats: bool,
     show_about: bool,
     report: Option<String>,
@@ -103,6 +109,7 @@ pub struct App {
     upd: crate::update::Shared,
     windows_cache: Vec<String>,
     cams_cache: Option<Vec<String>>,
+    cams_job: Option<Arc<Mutex<Option<Vec<String>>>>>,
     cpu: crate::hotkeys::CpuMeter,
     mem: f32,
     last_sample: Instant,
@@ -162,6 +169,10 @@ impl App {
             transform: None,
             rename: None,
             confirm_stop_stream: false,
+            confirm_start_stream: false,
+            confirm_stop_record: false,
+            confirm_quit: false,
+            quit_ok: false,
             show_stats: false,
             show_about: false,
             report: None,
@@ -186,6 +197,7 @@ impl App {
             },
             windows_cache: vec![],
             cams_cache: None,
+            cams_job: None,
             cpu: crate::hotkeys::CpuMeter::new(),
             mem: 0.0,
             last_sample: Instant::now() - Duration::from_secs(5),
@@ -262,9 +274,23 @@ impl App {
         }
     }
 
-    fn toggle_recording(&mut self) {
+    /// What would be lost by quitting now, e.g. "recording and live"; empty when nothing is running.
+    fn busy_text(&self) -> String {
+        let st = &self.status;
+        let parts: Vec<&str> = [(st.recording.is_some(), "recording"), (st.streaming.is_some(), "live"), (st.replay, "holding a replay")]
+            .into_iter()
+            .filter_map(|(on, t)| on.then_some(t))
+            .collect();
+        parts.join(" and ")
+    }
+
+    fn toggle_recording(&mut self, from_hotkey: bool) {
         if self.status.recording.is_some() {
-            self.outputs.stop_recording();
+            if self.s().confirm_stop_record && !from_hotkey {
+                self.confirm_stop_record = true;
+            } else {
+                self.outputs.stop_recording();
+            }
         } else {
             let s = self.s();
             let r = self.outputs.start_recording(&s);
@@ -280,6 +306,8 @@ impl App {
             } else {
                 self.outputs.stop_streaming();
             }
+        } else if s.confirm_start_stream && !from_hotkey {
+            self.confirm_start_stream = true;
         } else {
             let r = self.outputs.start_streaming(&s);
             self.report(r);
@@ -299,7 +327,7 @@ impl App {
     fn act(&mut self, a: Action) {
         crate::health::tag("HOTKEY", &format!("{a:?}"));
         match a {
-            Action::ToggleRecording => self.toggle_recording(),
+            Action::ToggleRecording => self.toggle_recording(true),
             Action::ToggleStreaming => self.toggle_streaming(true),
             Action::PauseRecording => self.outputs.toggle_pause(),
             Action::ToggleReplayBuffer => self.toggle_replay(),
@@ -324,8 +352,10 @@ impl App {
         }
     }
 
-    fn update_texture(ctx: &egui::Context, slot: &mut Option<(egui::TextureHandle, usize)>, f: &Arc<crate::capture::Frame>, name: &str) {
-        let key = Arc::as_ptr(f) as usize ^ ctx.cumulative_frame_nr() as usize;
+    /// Uploads a picture only when the compositor has made a new one since the last upload (`seq` is
+    /// its picture counter, read before the frame was taken), not on every screen refresh.
+    fn update_texture(ctx: &egui::Context, slot: &mut Option<(egui::TextureHandle, usize)>, f: &Arc<crate::capture::Frame>, seq: u64, name: &str) {
+        let key = seq as usize;
         if slot.as_ref().is_some_and(|(_, k)| *k == key) {
             return;
         }
@@ -352,12 +382,13 @@ impl App {
             });
             return;
         }
+        let seq = self.video.frames.load(std::sync::atomic::Ordering::Acquire);
         if let Some(f) = self.video.program.lock().unwrap().clone() {
-            Self::update_texture(&ctx, &mut self.program_tex, &f, "program");
+            Self::update_texture(&ctx, &mut self.program_tex, &f, seq, "program");
         }
         if studio {
             if let Some(f) = self.video.preview.lock().unwrap().clone() {
-                Self::update_texture(&ctx, &mut self.preview_tex, &f, "preview");
+                Self::update_texture(&ctx, &mut self.preview_tex, &f, seq, "preview");
             }
             let avail = ui.available_size();
             let side = ((avail.x - 140.0) / 2.0).max(50.0);
@@ -981,7 +1012,7 @@ impl App {
                 b = b.fill(ACCENT);
             }
             if ui.add_sized([bw, 24.0], b).clicked() {
-                self.toggle_recording();
+                self.toggle_recording(false);
             }
             if rec {
                 let label = if st.rec_paused { "Go" } else { "||" };
@@ -1089,6 +1120,32 @@ impl App {
                     }
                 });
             });
+        }
+        if let Some(answer) = yes_no(ctx, self.confirm_start_stream, "Start streaming?", "Are you sure you want to start streaming?") {
+            self.confirm_start_stream = false;
+            if answer {
+                let s = self.s();
+                let r = self.outputs.start_streaming(&s);
+                self.report(r);
+            }
+        }
+        if let Some(answer) = yes_no(ctx, self.confirm_stop_record, "Stop recording?", "Are you sure you want to stop recording?") {
+            self.confirm_stop_record = false;
+            if answer {
+                self.outputs.stop_recording();
+            }
+        }
+        let busy = self.busy_text();
+        if self.confirm_quit && busy.is_empty() {
+            self.confirm_quit = false;
+        }
+        let question = format!("Lightcast is still {busy}. If you quit now, it stops. Quit anyway?");
+        if let Some(answer) = yes_no(ctx, self.confirm_quit, "Quit Lightcast?", &question) {
+            self.confirm_quit = false;
+            if answer {
+                self.quit_ok = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
         }
         if self.show_stats {
             let mut open = true;
@@ -1363,8 +1420,8 @@ impl App {
             }
         });
         if let Some(r) = pick {
-            if self.status.recording.is_some() || self.status.streaming.is_some() {
-                self.error = Some("Stop recording and streaming before changing version.".into());
+            if !self.busy_text().is_empty() {
+                self.error = Some("Stop recording, streaming and the replay buffer before changing version.".into());
             } else {
                 crate::update::install_version(&self.upd, r.url, r.sha256, r.version);
             }
@@ -1549,6 +1606,9 @@ impl App {
                             if ui.button("Refresh").on_hover_text("Find cameras").clicked() || cams.is_none() {
                                 load_cams = true;
                             }
+                            if cams.is_none() {
+                                ui.label(egui::RichText::new("Looking for cameras…").color(Color32::GRAY));
+                            }
                         });
                         ui.end_row();
                     }
@@ -1633,8 +1693,20 @@ impl App {
         if refresh_windows {
             self.windows_cache = crate::capture::windows();
         }
-        if load_cams {
-            self.cams_cache = Some(self.outputs.ffmpeg().map(|f| crate::output::list_dshow_devices(&f).0).unwrap_or_default());
+        // Asking ffmpeg for the cameras takes a moment: do it on a thread so the window keeps drawing.
+        if let Some(done) = self.cams_job.as_ref().and_then(|j| j.lock().unwrap().take()) {
+            self.cams_cache = Some(done);
+            self.cams_job = None;
+        }
+        if load_cams && self.cams_job.is_none() {
+            let job = Arc::new(Mutex::new(None));
+            let (out, ff) = (job.clone(), self.outputs.ffmpeg());
+            let repaint = ctx.clone();
+            std::thread::spawn(move || {
+                *out.lock().unwrap() = Some(ff.map(|f| crate::output::list_dshow_devices(&f).0).unwrap_or_default());
+                repaint.request_repaint();
+            });
+            self.cams_job = Some(job);
         }
         if let Some(ok) = done {
             let p = self.props.take().unwrap();
@@ -1735,10 +1807,10 @@ impl App {
                                 ui.add(egui::Slider::new(smoothness, 0.001..=1.0).text("Smoothness"));
                             }
                             VideoFilter::Crop { left, top, right, bottom } => {
-                                ui.add(egui::DragValue::new(left).prefix("Left: "));
-                                ui.add(egui::DragValue::new(top).prefix("Top: "));
-                                ui.add(egui::DragValue::new(right).prefix("Right: "));
-                                ui.add(egui::DragValue::new(bottom).prefix("Bottom: "));
+                                ui.add(egui::DragValue::new(left).range(0..=16384).prefix("Left: "));
+                                ui.add(egui::DragValue::new(top).range(0..=16384).prefix("Top: "));
+                                ui.add(egui::DragValue::new(right).range(0..=16384).prefix("Right: "));
+                                ui.add(egui::DragValue::new(bottom).range(0..=16384).prefix("Bottom: "));
                             }
                         }
                     });
@@ -1986,6 +2058,8 @@ fn settings_page(
             ui.vertical(|ui| {
                 ui.checkbox(&mut s.confirm_start_stream, "Show confirmation dialog when starting streams");
                 ui.checkbox(&mut s.confirm_stop_stream, "Show confirmation dialog when stopping streams");
+                ui.checkbox(&mut s.confirm_stop_record, "Show confirmation dialog when stopping recordings");
+                ui.label(egui::RichText::new("Hotkeys never ask. Quitting while recording or live always asks.").small().color(Color32::GRAY));
             });
             ui.end_row();
             ui.label("Preview");
@@ -2300,7 +2374,13 @@ impl eframe::App for App {
             self.last_sample = Instant::now();
         }
         if matches!(*self.upd.lock().unwrap(), crate::update::State::Restarting) {
+            self.quit_ok = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        // Closing the window while recording, live or holding a replay asks first.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quit_ok && self.screenshot.is_none() && !self.busy_text().is_empty() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.confirm_quit = true;
         }
         if !ctx.egui_wants_keyboard_input() {
             if let Some(sel) = self.selected {
@@ -2436,6 +2516,26 @@ impl eframe::App for App {
         // Give ffmpeg a moment to finish the files.
         std::thread::sleep(Duration::from_millis(800));
     }
+}
+
+/// A small centred Yes/No window, shown while `open`. Returns the answer once a button is pressed.
+fn yes_no(ctx: &egui::Context, open: bool, title: &str, question: &str) -> Option<bool> {
+    if !open {
+        return None;
+    }
+    let mut answer = None;
+    egui::Window::new(title).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        ui.label(question);
+        ui.horizontal(|ui| {
+            if ui.button("Yes").clicked() {
+                answer = Some(true);
+            }
+            if ui.button("No").clicked() {
+                answer = Some(false);
+            }
+        });
+    });
+    answer
 }
 
 fn pct(s: &str) -> String {
