@@ -29,6 +29,23 @@ pub fn parse(combo: &str) -> Option<(u32, u32)> {
                     "PAGEUP" => 0x21,
                     "PAGEDOWN" => 0x22,
                     "PAUSE" => 0x13,
+                    "UP" => 0x26,
+                    "DOWN" => 0x28,
+                    "LEFT" => 0x25,
+                    "RIGHT" => 0x27,
+                    "TAB" => 0x09,
+                    "ENTER" => 0x0D,
+                    "COMMA" => 0xBC,
+                    "PERIOD" => 0xBE,
+                    "MINUS" => 0xBD,
+                    "EQUALS" => 0xBB,
+                    "SEMICOLON" => 0xBA,
+                    "QUOTE" => 0xDE,
+                    "SLASH" => 0xBF,
+                    "BACKSLASH" => 0xDC,
+                    "OPENBRACKET" => 0xDB,
+                    "CLOSEBRACKET" => 0xDD,
+                    "BACKQUOTE" => 0xC0,
                     k if k.starts_with("NUM") && k[3..].parse::<u32>().is_ok_and(|n| n <= 9) => {
                         0x60 + k[3..].parse::<u32>().unwrap()
                     }
@@ -40,8 +57,70 @@ pub fn parse(combo: &str) -> Option<(u32, u32)> {
     key.map(|k| (mods | 0x4000, k)) // 0x4000: don't repeat while held
 }
 
+/// Turns a key press into text like "Ctrl+Shift+F9". F-keys may stand alone; other keys need a
+/// modifier so that ordinary typing is never hijacked.
+pub fn combo_from_keys(key: eframe::egui::Key, m: eframe::egui::Modifiers) -> Option<String> {
+    use eframe::egui::Key;
+    let name: String = match key {
+        Key::ArrowUp => "Up".into(),
+        Key::ArrowDown => "Down".into(),
+        Key::ArrowLeft => "Left".into(),
+        Key::ArrowRight => "Right".into(),
+        Key::Space => "Space".into(),
+        Key::Insert => "Insert".into(),
+        Key::Delete => "Delete".into(),
+        Key::Home => "Home".into(),
+        Key::End => "End".into(),
+        Key::PageUp => "PageUp".into(),
+        Key::PageDown => "PageDown".into(),
+        Key::Tab => "Tab".into(),
+        Key::Enter => "Enter".into(),
+        Key::Comma => "Comma".into(),
+        Key::Period => "Period".into(),
+        Key::Minus => "Minus".into(),
+        Key::Equals => "Equals".into(),
+        Key::Semicolon => "Semicolon".into(),
+        Key::Quote => "Quote".into(),
+        Key::Slash => "Slash".into(),
+        Key::Backslash => "Backslash".into(),
+        Key::OpenBracket => "OpenBracket".into(),
+        Key::CloseBracket => "CloseBracket".into(),
+        Key::Backtick => "BackQuote".into(),
+        k => {
+            let n = k.name();
+            let letter_or_digit = n.len() == 1 && n.chars().all(|c| c.is_ascii_alphanumeric());
+            let f_key = n.starts_with('F') && n[1..].parse::<u32>().is_ok();
+            if !(letter_or_digit || f_key) {
+                return None;
+            }
+            n.to_string()
+        }
+    };
+    let is_f = name.starts_with('F') && name[1..].parse::<u32>().is_ok();
+    if !m.ctrl && !m.alt && !m.shift && !is_f {
+        return None;
+    }
+    let mut out = String::new();
+    if m.ctrl {
+        out.push_str("Ctrl+");
+    }
+    if m.alt {
+        out.push_str("Alt+");
+    }
+    if m.shift {
+        out.push_str("Shift+");
+    }
+    out.push_str(&name);
+    parse(&out).map(|_| out)
+}
+
 /// Runs a thread that registers the hotkeys and sends an action when one is pressed.
-pub fn start(bindings: Arc<Mutex<(u64, Vec<(Action, String)>)>>, tx: Sender<Action>, ctx: eframe::egui::Context) {
+pub fn start(
+    bindings: Arc<Mutex<(u64, Vec<(Action, String)>)>>,
+    failed: Arc<Mutex<Vec<(Action, String)>>>,
+    tx: Sender<Action>,
+    ctx: eframe::egui::Context,
+) {
     #[cfg(windows)]
     std::thread::Builder::new()
         .name("hotkeys".into())
@@ -59,14 +138,19 @@ pub fn start(bindings: Arc<Mutex<(u64, Vec<(Action, String)>)>>, tx: Sender<Acti
                             let _ = UnregisterHotKey(None, id);
                         }
                     }
+                    let mut bad = Vec::new();
                     for (i, (a, combo)) in list.iter().enumerate() {
                         if let Some((m, k)) = parse(combo) {
                             let id = i as i32 + 1;
                             if unsafe { RegisterHotKey(None, id, HOT_KEY_MODIFIERS(m), k) }.is_ok() {
                                 active.push((id, *a));
+                            } else {
+                                crate::health::note(&format!("hotkey {combo} could not be registered (in use by another program?)"));
+                                bad.push((*a, combo.clone()));
                             }
                         }
                     }
+                    *failed.lock().unwrap() = bad;
                 }
                 let mut msg = MSG::default();
                 while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
@@ -82,7 +166,7 @@ pub fn start(bindings: Arc<Mutex<(u64, Vec<(Action, String)>)>>, tx: Sender<Acti
         })
         .ok();
     #[cfg(not(windows))]
-    let _ = (bindings, tx, ctx);
+    let _ = (bindings, failed, tx, ctx);
 }
 
 /// Whole-PC CPU use, worked out between two readings.
@@ -135,6 +219,19 @@ pub fn memory_mb() -> f32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn captures_keys_as_text() {
+        use super::{combo_from_keys, parse};
+        use eframe::egui::{Key, Modifiers};
+        let ctrl_shift = Modifiers { ctrl: true, shift: true, ..Default::default() };
+        assert_eq!(combo_from_keys(Key::F9, ctrl_shift).as_deref(), Some("Ctrl+Shift+F9"));
+        assert_eq!(combo_from_keys(Key::F9, Modifiers::NONE).as_deref(), Some("F9"));
+        assert_eq!(combo_from_keys(Key::R, Modifiers::NONE), None); // plain letters would hijack typing
+        assert_eq!(combo_from_keys(Key::R, Modifiers { alt: true, ..Default::default() }).as_deref(), Some("Alt+R"));
+        assert_eq!(combo_from_keys(Key::ArrowUp, Modifiers { ctrl: true, ..Default::default() }).as_deref(), Some("Ctrl+Up"));
+        assert!(parse("Ctrl+Comma").is_some() && parse("Ctrl+Backquote").is_some());
+    }
+
     #[test]
     fn parses_combos() {
         assert_eq!(super::parse("Ctrl+Shift+F9"), Some((0x4006, 0x78)));

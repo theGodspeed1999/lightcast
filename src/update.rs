@@ -25,7 +25,7 @@ pub fn new() -> Shared {
     Arc::new(Mutex::new(State::Idle))
 }
 
-fn quiet(cmd: &mut Command) -> &mut Command {
+pub(crate) fn quiet(cmd: &mut Command) -> &mut Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -110,7 +110,7 @@ fn fetch_latest() -> Result<State, String> {
     Ok(State::Available { version: tag.trim_start_matches(['v', 'V']).to_string(), url, sha256 })
 }
 
-fn sha256_of(path: &std::path::Path) -> Result<String, String> {
+pub(crate) fn sha256_of(path: &std::path::Path) -> Result<String, String> {
     let out = quiet(Command::new("certutil.exe").args(["-hashfile"]).arg(path).arg("SHA256")).output().map_err(|e| e.to_string())?;
     String::from_utf8_lossy(&out.stdout)
         .lines()

@@ -52,6 +52,7 @@ pub fn find_ffmpeg(configured: &str) -> Option<PathBuf> {
         let p = PathBuf::from(configured.trim());
         candidates.push(if p.is_dir() { p.join(exe) } else { p });
     }
+    candidates.push(crate::ffmpeg_dl::dir().join(exe));
     if let Ok(me) = std::env::current_exe() {
         if let Some(dir) = me.parent() {
             candidates.push(dir.join(exe));
@@ -655,6 +656,10 @@ impl Encoder {
 
     fn error_text(&self) -> String {
         let e = self.errors.lock().unwrap().trim().to_string();
+        if !e.is_empty() {
+            let tail: Vec<&str> = e.lines().rev().take(12).collect::<Vec<_>>().into_iter().rev().collect();
+            crate::health::note_once(&format!("ffmpeg stopped, last output: {}", tail.join(" / ")));
+        }
         if e.contains("Unknown encoder") || e.contains("libx264") {
             format!("This ffmpeg can't encode H.264 (libx264): {e}")
         } else if e.is_empty() {
@@ -855,7 +860,7 @@ impl Outputs {
             }
             st.shared = None;
         }
-        let ff = st.ffmpeg.clone().ok_or("ffmpeg wasn't found. Set its location in Settings > Output.")?;
+        let ff = st.ffmpeg.clone().ok_or("ffmpeg wasn't found. Use Help > Install ffmpeg, or set its location in Settings > Output.")?;
         let v = s.video_bitrate.to_string() + "k";
         let codec = vec![
             "-preset".into(), s.preset.clone(), "-b:v".into(), v.clone(), "-minrate".into(), v.clone(),
@@ -877,7 +882,7 @@ impl Outputs {
         if st.rec.is_some() {
             return Ok(());
         }
-        let ff = st.ffmpeg.clone().ok_or("ffmpeg wasn't found. Set its location in Settings > Output.")?;
+        let ff = st.ffmpeg.clone().ok_or("ffmpeg wasn't found. Use Help > Install ffmpeg, or set its location in Settings > Output.")?;
         let dir = PathBuf::from(&s.rec_path);
         std::fs::create_dir_all(&dir).map_err(|e| format!("Can't use the recording folder: {e}"))?;
         let path = unique_path(&dir, &crate::config::format_filename(&s.filename_format), s.rec_format.ext());

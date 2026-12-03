@@ -7,9 +7,10 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-const MAX_BYTES: u64 = 200 * 1024;
+const MAX_BYTES: u64 = 512 * 1024;
 static FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
 static LAST_SAMPLE: Mutex<String> = Mutex::new(String::new());
+static ONCE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 pub fn log_path() -> PathBuf {
     crate::config::config_dir().join("health.log")
@@ -184,6 +185,96 @@ pub fn start_sampler(video: std::sync::Arc<crate::video::VideoState>, outputs: s
 
 pub fn note(text: &str) {
     write_line(&scrub(&format!("NOTE {text}")));
+}
+
+/// A line with its own tag (CLICK, ERROR, SYS, DEPENDENCY, ...), so a log can be searched by kind.
+pub fn tag(tag: &str, text: &str) {
+    write_line(&scrub(&format!("{tag} {}", text.replace(['\r', '\n'], " "))));
+}
+
+/// Like `note`, but only the first time this exact text is seen.
+pub fn note_once(text: &str) {
+    {
+        let mut seen = ONCE.lock().unwrap();
+        if seen.iter().any(|t| t == text) {
+            return;
+        }
+        seen.push(text.to_string());
+    }
+    note(text);
+}
+
+/// A button, menu item or box the person clicked.
+pub fn click(kind: &str, label: &str) {
+    let label: String = label.replace(['\r', '\n'], " ").chars().take(60).collect();
+    tag("CLICK", &format!("{kind} \"{label}\""));
+}
+
+fn run_text(cmd: &mut std::process::Command) -> Option<String> {
+    let out = crate::update::quiet(cmd).output().ok()?;
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn on_path(name: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(name).is_file()))
+        || std::path::Path::new(&format!(r"C:\Windows\System32\{name}")).is_file()
+}
+
+/// Writes what this PC is like and which helper programs are present. Runs once at start-up;
+/// the slower lookups happen on a background thread so start-up is not delayed.
+pub fn log_system(gpu: Option<String>, ffmpeg: Option<PathBuf>) {
+    let cpu = std::env::var("PROCESSOR_IDENTIFIER").unwrap_or_default();
+    #[cfg(windows)]
+    let (total, free) = {
+        use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut ms = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+        if unsafe { GlobalMemoryStatusEx(&mut ms) }.is_ok() { (ms.ullTotalPhys / 1048576, ms.ullAvailPhys / 1048576) } else { (0, 0) }
+    };
+    #[cfg(not(windows))]
+    let (total, free) = (0u64, 0u64);
+    tag("SYS", &format!("cpu=\"{cpu}\" arch={} ram_total_mb={total} ram_free_mb={free}", std::env::var("PROCESSOR_ARCHITECTURE").unwrap_or_default()));
+    match gpu {
+        Some(g) => tag("SYS", &format!("graphics={g}")),
+        None => tag("SYS", "graphics=unknown (no wgpu adapter info)"),
+    }
+    let mons: Vec<String> = crate::capture::monitors().iter().map(|m| format!("{}x{}{}", m.w, m.h, if m.primary { " primary" } else { "" })).collect();
+    tag("SYS", &format!("monitors={}", mons.join(", ")));
+    std::thread::spawn(move || {
+        if let Some(v) = run_text(std::process::Command::new("cmd").args(["/c", "ver"])) {
+            tag("SYS", &format!("os=\"{v}\""));
+        }
+        tag("SYS", &format!("curl={} certutil={} tar={}", on_path("curl.exe"), on_path("certutil.exe"), on_path("tar.exe")));
+        match ffmpeg {
+            Some(p) => {
+                let v = run_text(std::process::Command::new(&p).arg("-version")).and_then(|t| t.lines().next().map(str::to_string)).unwrap_or_else(|| "did not run".into());
+                tag("SYS", &format!("ffmpeg={} version=\"{v}\"", p.display()));
+            }
+            None => tag("DEPENDENCY", "ffmpeg is missing: recording and streaming cannot work until it is installed (Help > Install ffmpeg)"),
+        }
+    });
+}
+
+/// What a problem report should carry besides the usage lines: this PC's details and anything
+/// that went wrong in the latest session.
+pub fn report_extract() -> (String, String) {
+    let t = std::fs::read_to_string(log_path()).unwrap_or_default();
+    let lines: Vec<&str> = t.lines().collect();
+    let start = lines.iter().rposition(|l| l.contains(" START ")).unwrap_or(0);
+    let strip = |l: &&str| l.get(20..).unwrap_or(l).to_string();
+    let sys: Vec<String> = lines[start..].iter().filter(|l| l.contains(" SYS ") || l.contains(" DEPENDENCY ")).map(strip).collect();
+    let bad: Vec<String> = lines[start..]
+        .iter()
+        .filter(|l| ["ERROR ", "PANIC ", "CRASH ", "STATUS ", "SOURCE ", "INSTALL ", "NOTE "].iter().any(|k| l.contains(&format!(" {k}"))))
+        .rev()
+        .take(12)
+        .map(strip)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    (sys.join("
+"), bad.join("
+"))
 }
 
 pub fn clean_exit() {

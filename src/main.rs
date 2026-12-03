@@ -5,6 +5,7 @@ mod app;
 mod audio;
 mod capture;
 mod config;
+mod ffmpeg_dl;
 mod health;
 mod hotkeys;
 mod output;
@@ -53,7 +54,19 @@ fn main() -> eframe::Result<()> {
         run_and_return: true,
         ..Default::default()
     };
-    eframe::run_native("Lightcast", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, screenshot)))))
+    let r = eframe::run_native("Lightcast", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, screenshot)))));
+    if let Err(e) = &r {
+        // Nothing else would show this: the program has no console window.
+        health::tag("ERROR", &format!("could not start the window: {e}"));
+        rfd::MessageDialog::new()
+            .set_title("Lightcast could not start")
+            .set_description(format!("{e}
+
+A graphics driver update may help. Details are in {}", health::log_path().display()))
+            .set_level(rfd::MessageLevel::Error)
+            .show();
+    }
+    r
 }
 
 /// The window and taskbar icon, from the same picture that is built into the exe.

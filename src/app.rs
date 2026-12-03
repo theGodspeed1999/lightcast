@@ -76,6 +76,7 @@ pub struct App {
     outputs: Arc<Outputs>,
     hotkeys: Arc<Mutex<(u64, Vec<(Action, String)>)>>,
     hotkey_rx: Receiver<Action>,
+    hk_failed: Arc<Mutex<Vec<(Action, String)>>>,
     program_tex: Option<(egui::TextureHandle, usize)>,
     preview_tex: Option<(egui::TextureHandle, usize)>,
     selected: Option<u64>,
@@ -90,6 +91,10 @@ pub struct App {
     show_stats: bool,
     show_about: bool,
     report: Option<String>,
+    ff: crate::ffmpeg_dl::Shared,
+    show_ffmpeg: bool,
+    last_status_msg: String,
+    last_notes: String,
     logo: egui::TextureHandle,
     /// Last size this program gave each media item, so only untouched items are refitted.
     fitted: std::collections::HashMap<u64, Transform>,
@@ -124,9 +129,16 @@ impl App {
         let video = crate::video::start(coll.clone(), settings.clone(), shared.clone(), outputs.clone());
         let audio = crate::audio::start(coll.clone(), shared.clone(), outputs.clone());
         let (tx, rx): (Sender<Action>, Receiver<Action>) = std::sync::mpsc::channel();
+        let hk_failed = Arc::new(Mutex::new(Vec::new()));
+        let ffmpeg_missing = outputs.ffmpeg().is_none();
         if screenshot.is_none() {
-            crate::hotkeys::start(hotkeys.clone(), tx, cc.egui_ctx.clone());
+            crate::hotkeys::start(hotkeys.clone(), hk_failed.clone(), tx, cc.egui_ctx.clone());
             crate::health::start_sampler(video.clone(), outputs.clone());
+            let gpu = cc.wgpu_render_state.as_ref().map(|r| {
+                let i = r.adapter.get_info();
+                format!("\"{}\" backend={:?} type={:?} driver=\"{} {}\"", i.name, i.backend, i.device_type, i.driver, i.driver_info)
+            });
+            crate::health::log_system(gpu, outputs.ffmpeg());
         }
         App {
             coll,
@@ -137,6 +149,7 @@ impl App {
             outputs,
             hotkeys,
             hotkey_rx: rx,
+            hk_failed,
             program_tex: None,
             preview_tex: None,
             selected: None,
@@ -151,6 +164,10 @@ impl App {
             show_stats: false,
             show_about: false,
             report: None,
+            ff: crate::ffmpeg_dl::new(),
+            show_ffmpeg: screenshot.is_none() && ffmpeg_missing,
+            last_status_msg: String::new(),
+            last_notes: String::new(),
             logo: {
                 let img = image::load_from_memory(include_bytes!("../assets/icon.png")).expect("icon.png").into_rgba8();
                 let size = [img.width() as usize, img.height() as usize];
@@ -238,6 +255,7 @@ impl App {
 
     fn report(&mut self, r: Result<(), String>) {
         if let Err(e) = r {
+            crate::health::tag("ERROR", &e);
             self.error = Some(e);
         }
     }
@@ -277,6 +295,7 @@ impl App {
     }
 
     fn act(&mut self, a: Action) {
+        crate::health::tag("HOTKEY", &format!("{a:?}"));
         match a {
             Action::ToggleRecording => self.toggle_recording(),
             Action::ToggleStreaming => self.toggle_streaming(true),
@@ -1002,7 +1021,10 @@ impl App {
             } else if let Some(m) = &st.message {
                 ui.label(m);
             } else if !st.ffmpeg {
-                ui.label(egui::RichText::new("! ffmpeg not found — recording and streaming need it (Settings > Output)").color(Color32::from_rgb(255, 170, 60)));
+                ui.label(egui::RichText::new("! ffmpeg not found — recording and streaming need it").color(Color32::from_rgb(255, 170, 60)));
+                if ui.small_button("Install ffmpeg").clicked() {
+                    self.show_ffmpeg = true;
+                }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if let crate::update::State::Available { version, .. } = self.upd.lock().unwrap().clone() {
@@ -1090,6 +1112,7 @@ impl App {
             self.show_stats = open;
         }
         self.report_dialog(ctx);
+        self.ffmpeg_dialog(ctx);
         self.update_dialog(ctx);
         if self.show_about {
             let mut open = true;
@@ -1103,6 +1126,95 @@ impl App {
                 ui.label("tuned for computers without a graphics card (x264 on the CPU).");
             });
             self.show_about = open;
+        }
+    }
+
+    /// Writes to the health log what the person clicked, and any new problem message.
+    fn log_changes(&mut self, ctx: &egui::Context, s: &Settings) {
+        if self.screenshot.is_some() {
+            return;
+        }
+        use egui::output::OutputEvent;
+        ctx.output(|o| {
+            for ev in &o.events {
+                if let OutputEvent::Clicked(i) | OutputEvent::DoubleClicked(i) = ev {
+                    // Text boxes are skipped so nothing typed (like a stream key) can reach the log.
+                    if !matches!(i.role, egui::Role::TextInput | egui::Role::MultilineTextInput) {
+                        crate::health::click(&format!("{:?}", i.role), i.label.as_deref().unwrap_or(""));
+                    }
+                }
+            }
+        });
+        let msg = self.status.message.clone().unwrap_or_default();
+        if msg != self.last_status_msg {
+            if !msg.is_empty() {
+                crate::health::tag("STATUS", &msg);
+            }
+            self.last_status_msg = msg;
+        }
+        let notes = {
+            let n = self.shared.notes.lock().unwrap();
+            let c = self.coll.lock().unwrap();
+            let mut v: Vec<String> =
+                n.iter().map(|(id, t)| format!("{}: {}", c.source(*id).map(|x| x.kind.label()).unwrap_or("?"), t)).collect();
+            v.sort();
+            v.join(" | ")
+        };
+        if notes != self.last_notes {
+            if !notes.is_empty() {
+                crate::health::tag("SOURCE", &notes);
+            }
+            self.last_notes = notes;
+        }
+        // A finished ffmpeg download: look for it again so recording works without a restart.
+        if matches!(*self.ff.lock().unwrap(), crate::ffmpeg_dl::State::Done) && !self.status.ffmpeg {
+            self.outputs.refresh_ffmpeg(&s.ffmpeg_path);
+        }
+    }
+
+    fn ffmpeg_dialog(&mut self, ctx: &egui::Context) {
+        if !self.show_ffmpeg {
+            return;
+        }
+        use crate::ffmpeg_dl::State;
+        let st = self.ff.lock().unwrap().clone();
+        let have = self.status.ffmpeg;
+        let mut open = true;
+        let mut go = false;
+        egui::Window::new("Install ffmpeg").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+            if have {
+                ui.label("ffmpeg is installed. Recording and streaming are ready.");
+                return;
+            }
+            match &st {
+                State::Working(m) => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(m);
+                    });
+                }
+                State::Idle | State::Done | State::Failed(_) => {
+                    ui.label("Lightcast needs ffmpeg to record and stream, and it is not on this PC.");
+                    ui.label(
+                        egui::RichText::new("Download it now? About 120 MB from gyan.dev. The file is checked against the checksum they publish and kept in Lightcast's own folder.")
+                            .small()
+                            .color(Color32::GRAY),
+                    );
+                    ui.label(egui::RichText::new("Or install it yourself with:  winget install Gyan.FFmpeg  and restart Lightcast.").small().color(Color32::GRAY));
+                    if let State::Failed(e) = &st {
+                        ui.label(egui::RichText::new(format!("! {e}")).color(Color32::from_rgb(255, 170, 60)));
+                    }
+                    if ui.add(egui::Button::new("Download and install").fill(ACCENT)).clicked() {
+                        go = true;
+                    }
+                }
+            }
+        });
+        if go {
+            crate::ffmpeg_dl::start(&self.ff);
+        }
+        if !open {
+            self.show_ffmpeg = false;
         }
     }
 
@@ -1635,6 +1747,8 @@ impl App {
         let coll = self.coll.clone();
         let (edit, page) = self.settings_edit.as_mut().unwrap();
         let mut done = None;
+        let failed = self.hk_failed.lock().unwrap().clone();
+        ctx.data_mut(|d| d.insert_temp(hk_id("hk_failed"), failed));
         egui::Window::new("Settings").collapsible(false).default_size([720.0, 480.0]).show(ctx, |ui| {
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
@@ -1707,6 +1821,7 @@ impl App {
             h.0 += 1;
             h.1 = new.hotkeys.clone();
         }
+        crate::health::tag("SETTINGS", &changed_settings(&cur, &new));
         *cur = new;
     }
 
@@ -1995,19 +2110,47 @@ fn settings_page(
             ui.end_row();
         }
         Page::Hotkeys => {
-            ui.label(egui::RichText::new("Work even when another program is in front. Example: Ctrl+Shift+F9").small().color(Color32::GRAY));
+            ui.label(egui::RichText::new("Work even when another program is in front. Click a box, then press the keys you want.").small().color(Color32::GRAY));
             ui.end_row();
+            let cap_id = hk_id("hk_capture");
+            let failed: Vec<(Action, String)> = ui.ctx().data(|d| d.get_temp(hk_id("hk_failed"))).unwrap_or_default();
+            let capturing: Option<Action> = ui.ctx().data(|d| d.get_temp(cap_id));
             for a in Action::ALL {
                 ui.label(a.label());
-                let mut k = s.hotkey(a);
-                let valid = k.is_empty() || crate::hotkeys::parse(&k).is_some();
-                let mut te = egui::TextEdit::singleline(&mut k).hint_text("none").desired_width(180.0);
-                if !valid {
-                    te = te.text_color(Color32::from_rgb(255, 120, 120));
-                }
-                if ui.add(te).changed() {
-                    s.set_hotkey(a, k);
-                }
+                let k = s.hotkey(a);
+                ui.horizontal(|ui| {
+                    if capturing == Some(a) {
+                        ui.add_sized([200.0, 22.0], egui::Button::new("Press keys… (Esc cancel, Backspace clear)").fill(ACCENT));
+                        let events = ui.ctx().input(|i| i.events.clone());
+                        for ev in events {
+                            if let egui::Event::Key { key, pressed: true, modifiers, repeat: false, .. } = ev {
+                                if key == egui::Key::Escape {
+                                    ui.ctx().data_mut(|d| d.remove::<Action>(cap_id));
+                                } else if key == egui::Key::Backspace && !modifiers.any() {
+                                    s.set_hotkey(a, String::new());
+                                    ui.ctx().data_mut(|d| d.remove::<Action>(cap_id));
+                                } else if let Some(combo) = crate::hotkeys::combo_from_keys(key, modifiers) {
+                                    s.set_hotkey(a, combo);
+                                    ui.ctx().data_mut(|d| d.remove::<Action>(cap_id));
+                                }
+                            }
+                        }
+                    } else {
+                        let shown = if k.is_empty() { "none".to_string() } else { k.clone() };
+                        if ui.add_sized([200.0, 22.0], egui::Button::new(shown)).clicked() {
+                            ui.ctx().data_mut(|d| d.insert_temp(cap_id, a));
+                        }
+                        if !k.is_empty() && ui.small_button("x").on_hover_text("Clear").clicked() {
+                            s.set_hotkey(a, String::new());
+                        }
+                    }
+                    let dup = !k.is_empty() && Action::ALL.iter().any(|b| *b != a && s.hotkey(*b) == k);
+                    if dup {
+                        ui.label(egui::RichText::new("same as another action").small().color(Color32::from_rgb(255, 170, 60)));
+                    } else if failed.iter().any(|(fa, fk)| *fa == a && *fk == k) {
+                        ui.label(egui::RichText::new("in use by another program").small().color(Color32::from_rgb(255, 120, 120)));
+                    }
+                });
                 ui.end_row();
             }
         }
@@ -2056,13 +2199,18 @@ fn style(ctx: &egui::Context) {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let capturing_hotkey = ctx.data(|d| d.get_temp::<Action>(hk_id("hk_capture"))).is_some();
         while let Ok(a) = self.hotkey_rx.try_recv() {
-            self.act(a);
+            // While a new hotkey is being recorded, pressing keys must not trigger actions.
+            if !capturing_hotkey {
+                self.act(a);
+            }
         }
         let s = self.s();
         self.outputs.tick(&s);
         self.status = self.outputs.status();
         self.auto_fit_media(&s);
+        self.log_changes(&ctx, &s);
         if self.last_sample.elapsed() >= Duration::from_secs(1) {
             self.cpu.sample();
             self.mem = crate::hotkeys::memory_mb();
@@ -2115,6 +2263,10 @@ impl eframe::App for App {
                 ui.menu_button("Help", |ui| {
                     if ui.button("Report a problem…").clicked() {
                         self.report = Some(String::new());
+                        ui.close();
+                    }
+                    if ui.button("Install ffmpeg…").clicked() {
+                        self.show_ffmpeg = true;
                         ui.close();
                     }
                     if ui.button("Check for updates").clicked() {
@@ -2214,17 +2366,21 @@ fn pct(s: &str) -> String {
 /// A new-issue page on GitHub with the description and the end of the health log filled in.
 /// (The address has a length limit, so only the most recent lines are included.)
 fn issue_url(what: &str) -> String {
-    let mut log = crate::health::tail(40);
-    while pct(&log).len() > 3500 {
+    let (sys, bad) = crate::health::report_extract();
+    let mut log = crate::health::tail(25);
+    while pct(&log).len() > 2600 {
         match log.find('\n') {
             Some(i) => log = log[i + 1..].to_string(),
             None => break,
         }
     }
+    let what: String = what.trim().chars().take(1500).collect();
     let body = format!(
-        "**What happened**\n{}\n\n**Version** {}\n\n**Health log (last lines)**\n```\n{}\n```\n",
-        if what.trim().is_empty() { "(please describe)" } else { what.trim() },
+        "**What happened**\n{}\n\n**Version** {}\n\n**This PC**\n```\n{}\n```\n\n**Problems this session**\n```\n{}\n```\n\n**Health log (last lines)**\n```\n{}\n```\n",
+        if what.is_empty() { "(please describe)" } else { &what },
         crate::health::VERSION,
+        sys,
+        if bad.is_empty() { "(none logged)" } else { &bad },
         log
     );
     format!("https://github.com/{}/issues/new?title={}&body={}", crate::update::REPO, pct("Problem report"), pct(&body))
@@ -2232,4 +2388,64 @@ fn issue_url(what: &str) -> String {
 
 fn open_url(url: &str) {
     let _ = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).spawn();
+}
+
+#[allow(deprecated)]
+fn hk_id(name: &str) -> egui::Id {
+    egui::Id::new(name)
+}
+
+/// Names (and, for harmless values, the new values) of the settings that changed, for the log.
+fn changed_settings(old: &Settings, new: &Settings) -> String {
+    let (Ok(serde_json::Value::Object(a)), Ok(serde_json::Value::Object(b))) = (serde_json::to_value(old), serde_json::to_value(new)) else {
+        return "changed".into();
+    };
+    let secret = ["key", "url", "server", "path", "folder", "password", "user"];
+    let mut out = Vec::new();
+    for (k, v) in &b {
+        if a.get(k) != Some(v) {
+            let hide = secret.iter().any(|s| k.to_lowercase().contains(s));
+            match v {
+                serde_json::Value::Number(_) | serde_json::Value::Bool(_) if !hide => out.push(format!("{k}={v}")),
+                serde_json::Value::String(s) if !hide && s.len() <= 24 => out.push(format!("{k}={s}")),
+                _ => out.push(k.clone()),
+            }
+        }
+    }
+    if out.is_empty() { "no change".into() } else { out.join(", ") }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The health log relies on egui reporting clicks with their label; check that it does.
+    #[test]
+    fn button_clicks_are_reported_with_their_label() {
+        let ctx = egui::Context::default();
+        let pos = Pos2::new(12.0, 12.0);
+        let mut clicked = Vec::new();
+        for events in [
+            vec![egui::Event::PointerMoved(pos)],
+            vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }],
+            vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }],
+        ] {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 200.0))),
+                events,
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |ui| {
+                ui.add(egui::Button::new("Start Recording"));
+            });
+            let events = out.platform_output.events.clone();
+            out.drop_without_applying_deltas();
+            for ev in events {
+                if let egui::output::OutputEvent::Clicked(i) = ev {
+                    clicked.push(i.label.unwrap_or_default());
+                }
+            }
+        }
+        assert_eq!(clicked, vec!["Start Recording".to_string()]);
+    }
 }
