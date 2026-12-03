@@ -16,6 +16,13 @@ use eframe::egui;
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--self-update") {
+        health::init();
+        let r = update::headless();
+        health::note(&format!("self-update: {r}"));
+        println!("{r}");
+        return Ok(());
+    }
     let screenshot = args
         .iter()
         .position(|a| a == "--screenshot")

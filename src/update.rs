@@ -35,7 +35,7 @@ fn quiet(cmd: &mut Command) -> &mut Command {
 }
 
 fn curl(args: &[&str]) -> Result<Vec<u8>, String> {
-    let out = quiet(Command::new("curl.exe").args(["-fsSL", "--max-time", "60", "-A", "Lightcast-updater"]).args(args))
+    let out = quiet(Command::new("curl.exe").args(["-fsSL", "--retry", "2", "--max-time", "600", "-A", "Lightcast-updater"]).args(args))
         .output()
         .map_err(|e| format!("curl.exe not available: {e}"))?;
     if out.status.success() {
@@ -47,6 +47,27 @@ fn curl(args: &[&str]) -> Result<Vec<u8>, String> {
 
 fn parse_version(v: &str) -> Vec<u32> {
     v.trim_start_matches(['v', 'V']).split('.').map(|p| p.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(0)).collect()
+}
+
+/// The running version. Debug builds can pretend to be older (LIGHTCAST_FAKE_VERSION) to test updating.
+fn local_version() -> String {
+    #[cfg(debug_assertions)]
+    if let Ok(v) = std::env::var("LIGHTCAST_FAKE_VERSION") {
+        return v;
+    }
+    crate::health::VERSION.to_string()
+}
+
+/// `lightcast --self-update`: check and install without a window (for testing). Returns what happened.
+pub fn headless() -> String {
+    match fetch_latest() {
+        Ok(State::Available { version, url, sha256 }) => match do_install(&url, &sha256) {
+            Ok(()) => format!("updated to {version}"),
+            Err(e) => format!("install failed: {e}"),
+        },
+        Ok(s) => format!("{s:?}"),
+        Err(e) => format!("check failed: {e}"),
+    }
 }
 
 pub fn is_newer(remote: &str, local: &str) -> bool {
@@ -67,17 +88,20 @@ pub fn check(state: &Shared) {
         let r = fetch_latest();
         *state.lock().unwrap() = match r {
             Ok(s) => s,
-            Err(e) => State::Failed(e),
+            Err(e) => {
+                crate::health::note(&format!("update check failed: {e}"));
+                State::Failed(e)
+            }
         };
     });
 }
 
 fn fetch_latest() -> Result<State, String> {
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let body = curl(&["-H", "Accept: application/vnd.github+json", &url])?;
+    let body = curl(&["--max-time", "20", "-H", "Accept: application/vnd.github+json", &url])?;
     let v: serde_json::Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
     let tag = v["tag_name"].as_str().ok_or("no release found")?.to_string();
-    if !is_newer(&tag, crate::health::VERSION) {
+    if !is_newer(&tag, &local_version()) {
         return Ok(State::UpToDate);
     }
     let asset = v["assets"].as_array().and_then(|a| a.iter().find(|x| x["name"] == ASSET)).ok_or("release has no lightcast.exe")?;
@@ -119,7 +143,10 @@ pub fn install(state: &Shared) {
         let r = do_install(&url, &sha);
         *state.lock().unwrap() = match r {
             Ok(()) => State::Restarting,
-            Err(e) => State::Failed(e),
+            Err(e) => {
+                crate::health::note(&format!("update install failed: {e}"));
+                State::Failed(e)
+            }
         };
     });
 }
