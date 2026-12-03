@@ -308,6 +308,22 @@ impl Action {
         Action::MuteMic,
         Action::MuteDesktop,
     ];
+    /// The key combination each action starts with (and "Restore default" goes back to).
+    pub fn default_key(self) -> &'static str {
+        match self {
+            Action::ToggleRecording => "Ctrl+Shift+F9",
+            Action::ToggleStreaming => "Ctrl+Shift+F10",
+            Action::PauseRecording => "Ctrl+Shift+F11",
+            Action::SaveReplay => "Ctrl+Shift+F12",
+            Action::ToggleReplayBuffer => "Ctrl+Shift+F7",
+            Action::Transition => "Ctrl+Shift+F8",
+            Action::MuteMic => "Ctrl+Shift+F5",
+            Action::MuteDesktop => "Ctrl+Shift+F6",
+        }
+    }
+    pub fn default_hotkeys() -> Vec<(Action, String)> {
+        Action::ALL.iter().map(|a| (*a, a.default_key().to_string())).collect()
+    }
     pub fn label(self) -> &'static str {
         match self {
             Action::ToggleRecording => "Start / Stop Recording",
@@ -408,12 +424,7 @@ impl Default for Settings {
             out_w: ow,
             out_h: oh,
             fps: 30,
-            hotkeys: vec![
-                (Action::ToggleRecording, "Ctrl+Shift+F9".into()),
-                (Action::ToggleStreaming, "Ctrl+Shift+F10".into()),
-                (Action::PauseRecording, "Ctrl+Shift+F11".into()),
-                (Action::SaveReplay, "Ctrl+Shift+F12".into()),
-            ],
+            hotkeys: Action::default_hotkeys(),
             priority: Priority::AboveNormal,
         }
     }
@@ -428,6 +439,12 @@ impl Settings {
         if !k.trim().is_empty() {
             self.hotkeys.push((a, k));
         }
+    }
+    pub fn reset_hotkey(&mut self, a: Action) {
+        self.set_hotkey(a, a.default_key().to_string());
+    }
+    pub fn reset_all_hotkeys(&mut self) {
+        self.hotkeys = Action::default_hotkeys();
     }
     pub fn sanitize(&mut self) {
         self.base_w = self.base_w.clamp(32, 7680) & !1;

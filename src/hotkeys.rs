@@ -221,6 +221,18 @@ pub fn memory_mb() -> f32 {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn default_hotkeys_are_valid_and_unique() {
+        let keys: Vec<&str> = crate::config::Action::ALL.iter().map(|a| a.default_key()).collect();
+        for k in &keys {
+            assert!(super::parse(k).is_some(), "default {k} must parse");
+        }
+        let mut u = keys.clone();
+        u.sort();
+        u.dedup();
+        assert_eq!(u.len(), keys.len());
+    }
+
+    #[test]
     fn captures_keys_as_text() {
         use super::{combo_from_keys, parse};
         use eframe::egui::{Key, Modifiers};

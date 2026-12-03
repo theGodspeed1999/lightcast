@@ -2182,6 +2182,12 @@ fn settings_page(
         Page::Hotkeys => {
             ui.label(egui::RichText::new("Work even when another program is in front. Click a box, then press the keys you want.").small().color(Color32::GRAY));
             ui.end_row();
+            ui.label("");
+            if ui.button("Restore all to default").clicked() {
+                s.reset_all_hotkeys();
+                ui.ctx().data_mut(|d| d.remove::<Action>(hk_id("hk_capture")));
+            }
+            ui.end_row();
             let cap_id = hk_id("hk_capture");
             let failed: Vec<(Action, String)> = ui.ctx().data(|d| d.get_temp(hk_id("hk_failed"))).unwrap_or_default();
             let capturing: Option<Action> = ui.ctx().data(|d| d.get_temp(cap_id));
@@ -2212,6 +2218,9 @@ fn settings_page(
                         }
                         if !k.is_empty() && ui.small_button("x").on_hover_text("Clear").clicked() {
                             s.set_hotkey(a, String::new());
+                        }
+                        if k != a.default_key() && ui.small_button("Restore default").on_hover_text(format!("Back to {}", a.default_key())).clicked() {
+                            s.reset_hotkey(a);
                         }
                     }
                     let dup = !k.is_empty() && Action::ALL.iter().any(|b| *b != a && s.hotkey(*b) == k);
