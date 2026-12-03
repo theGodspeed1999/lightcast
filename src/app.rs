@@ -90,6 +90,8 @@ pub struct App {
     show_stats: bool,
     show_about: bool,
     report: Option<String>,
+    /// Last size this program gave each media item, so only untouched items are refitted.
+    fitted: std::collections::HashMap<u64, Transform>,
     show_update: bool,
     upd: crate::update::Shared,
     windows_cache: Vec<String>,
@@ -148,6 +150,7 @@ impl App {
             show_stats: false,
             show_about: false,
             report: None,
+            fitted: Default::default(),
             show_update: false,
             upd: {
                 let u = crate::update::new();
@@ -174,6 +177,34 @@ impl App {
     }
 
     /// The scene being edited: the preview scene in studio mode, otherwise the live one.
+    /// Media sources fill the canvas (keeping their shape) as soon as their picture size is known,
+    /// and again if the file changes — unless the person has moved or resized the item.
+    fn auto_fit_media(&mut self, s: &Settings) {
+        let sizes = self.video.sizes.lock().unwrap().clone();
+        if sizes.is_empty() {
+            return;
+        }
+        let (cw, ch) = (s.base_w as f32, s.base_h as f32);
+        let mut c = self.coll.lock().unwrap();
+        let media: Vec<u64> = c.sources.iter().filter(|x| matches!(x.kind, SourceKind::Media { .. })).map(|x| x.id).collect();
+        if media.is_empty() {
+            return;
+        }
+        for sc in c.scenes.iter_mut() {
+            for it in sc.items.iter_mut() {
+                let Some(&(w, h)) = sizes.get(&it.source).filter(|_| media.contains(&it.source)) else { continue };
+                if w == 0 || h == 0 || !(it.t.w <= 0.0 || self.fitted.get(&it.id) == Some(&it.t)) {
+                    continue;
+                }
+                let k = (cw / w as f32).min(ch / h as f32);
+                let (nw, nh) = (w as f32 * k, h as f32 * k);
+                let t = Transform { x: (cw - nw) / 2.0, y: (ch - nh) / 2.0, w: nw, h: nh };
+                it.t = t;
+                self.fitted.insert(it.id, t);
+            }
+        }
+    }
+
     fn edit_scene(&self, c: &Collection, studio: bool) -> usize {
         if studio {
             c.preview
@@ -2022,6 +2053,7 @@ impl eframe::App for App {
         let s = self.s();
         self.outputs.tick(&s);
         self.status = self.outputs.status();
+        self.auto_fit_media(&s);
         if self.last_sample.elapsed() >= Duration::from_secs(1) {
             self.cpu.sample();
             self.mem = crate::hotkeys::memory_mb();
