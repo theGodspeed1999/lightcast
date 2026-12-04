@@ -26,7 +26,7 @@ jobs:
           v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
           "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" "//DAppVersion=$v" installer/lightcast.iss
       - name: Upload program
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: lightcast-windows-x64
           path: |
