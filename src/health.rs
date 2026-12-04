@@ -336,6 +336,60 @@ pub fn clean_exit() {
     write_line("EXIT clean");
 }
 
+/// Runs when Windows shuts down, restarts or signs out: the program is then ended without its
+/// window closing, so without this the next start reports a crash and a recording may be cut.
+static ON_SESSION_END: Mutex<Option<Box<dyn Fn() + Send>>> = Mutex::new(None);
+#[cfg(windows)]
+static SESSION_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// Watches for Windows ending the session, from a hidden window on its own thread (only top-level
+/// windows are told). `on_end` gets a few seconds to finish files before Windows ends the program.
+pub fn watch_session_end(on_end: impl Fn() + Send + 'static) {
+    *ON_SESSION_END.lock().unwrap() = Some(Box::new(on_end));
+    #[cfg(windows)]
+    let _ = std::thread::Builder::new().name("session".into()).spawn(|| unsafe {
+        use windows::core::w;
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let Ok(module) = GetModuleHandleW(None) else { return };
+        let class = WNDCLASSW { lpfnWndProc: Some(session_proc), hInstance: module.into(), lpszClassName: w!("Lightcast.SessionWatch"), ..Default::default() };
+        RegisterClassW(&class);
+        let Ok(hwnd) = CreateWindowExW(Default::default(), w!("Lightcast.SessionWatch"), w!(""), WS_OVERLAPPED, 0, 0, 0, 0, None, None, Some(module.into()), None) else {
+            return;
+        };
+        SESSION_WINDOW.store(hwnd.0 as isize, std::sync::atomic::Ordering::Release);
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    });
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn session_proc(
+    hwnd: windows::Win32::Foundation::HWND,
+    msg: u32,
+    wp: windows::Win32::Foundation::WPARAM,
+    lp: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::Foundation::LRESULT;
+    use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, WM_ENDSESSION, WM_QUERYENDSESSION};
+    match msg {
+        WM_QUERYENDSESSION => LRESULT(1),
+        WM_ENDSESSION => {
+            if wp.0 != 0 {
+                write_line("EXIT Windows is shutting down, restarting or signing out");
+                if let Some(f) = ON_SESSION_END.lock().unwrap().as_ref() {
+                    f();
+                }
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
 /// The last `n` lines of the log, for the problem report.
 pub fn tail(n: usize) -> String {
     let t = std::fs::read_to_string(log_path()).unwrap_or_default();
@@ -353,5 +407,33 @@ mod tests {
         assert!(back.abs_diff(now) <= 1, "{back} vs {now}");
         assert_eq!(super::parse_stamp("2024-02-29 12:00:00Z NOTE x"), Some(1709208000));
         assert_eq!(super::parse_stamp("not a stamp at all here"), None);
+    }
+
+    /// Sends the hidden window the message Windows sends at shutdown and checks the program reacts.
+    #[cfg(windows)]
+    #[test]
+    fn reacts_when_windows_shuts_down() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_ENDSESSION, WM_QUERYENDSESSION};
+        let hit = Arc::new(AtomicBool::new(false));
+        let h = hit.clone();
+        super::watch_session_end(move || h.store(true, Ordering::SeqCst));
+        let start = std::time::Instant::now();
+        let mut hwnd = 0;
+        while hwnd == 0 && start.elapsed().as_secs() < 5 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            hwnd = super::SESSION_WINDOW.load(Ordering::Acquire);
+        }
+        assert_ne!(hwnd, 0, "hidden window was created");
+        let hwnd = HWND(hwnd as *mut _);
+        unsafe {
+            assert_eq!(SendMessageW(hwnd, WM_QUERYENDSESSION, Some(WPARAM(0)), Some(LPARAM(0))).0, 1, "may end");
+            SendMessageW(hwnd, WM_ENDSESSION, Some(WPARAM(0)), Some(LPARAM(0)));
+            assert!(!hit.load(Ordering::SeqCst), "a cancelled shutdown does nothing");
+            SendMessageW(hwnd, WM_ENDSESSION, Some(WPARAM(1)), Some(LPARAM(0)));
+        }
+        assert!(hit.load(Ordering::SeqCst), "shutdown ran the clean-up");
     }
 }

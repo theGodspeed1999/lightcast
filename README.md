@@ -8,8 +8,9 @@ features of a full streaming studio and leaves out the heavy extras.
 
 ## Download and install
 
-1. Open the [latest release](https://github.com/theGodspeed1999/lightcast/releases/latest) and download `lightcast.exe`.
-2. Put it in any folder and run it. There is no installer, and no extra runtime is needed.
+1. Open the [latest release](https://github.com/theGodspeed1999/lightcast/releases/latest) and download **`LightcastSetup.exe`**.
+2. Run it. It installs Lightcast for your user (no administrator needed) and adds it to the Start menu, so you can just type "Lightcast" in Start. No extra runtime is needed. To remove it, use Windows Settings > Apps.
+   (The plain `lightcast.exe` is also on the release page if you prefer a portable copy; the in-app updater uses it.)
 3. If ffmpeg is missing, Lightcast offers to download it for you (about 120 MB, checksum-checked).
 4. Later versions arrive from inside the app: **Help > Check for updates** lists every version, the newest is marked
    recommended, and you can roll back to an older one. The copy you were using is deleted automatically.

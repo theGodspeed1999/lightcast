@@ -124,6 +124,14 @@ fn find_device(host: &cpal::Host, name: &str, output: bool) -> Option<cpal::Devi
 }
 
 /// Open a capture stream. For an output device this records what it plays (loopback).
+/// Whether a stream error means the stream has stopped. A glitch (Xrun, which Windows reports
+/// right after a stream starts and now and then while running), a refused real-time boost or a
+/// followed default-device change leave the stream running; closing it for those lost up to 3 s
+/// of sound each time.
+fn stream_must_reopen(kind: cpal::ErrorKind) -> bool {
+    !matches!(kind, cpal::ErrorKind::Xrun | cpal::ErrorKind::RealtimeDenied | cpal::ErrorKind::DeviceChanged)
+}
+
 fn open_stream(host: &cpal::Host, name: &str, output: bool, buf: Arc<AudioBuf>, failed: Arc<std::sync::atomic::AtomicBool>) -> Option<cpal::Stream> {
     let dev = find_device(host, name, output)?;
     let cfg = if output { dev.default_output_config().ok()? } else { dev.default_input_config().ok()? };
@@ -142,8 +150,15 @@ fn open_stream(host: &cpal::Host, name: &str, output: bool, buf: Arc<AudioBuf>, 
         rs.process(&stereo, &mut out);
         buf.push(&out);
     };
-    // A stream error (device unplugged, default device changed) lets the mixer reopen the device.
-    let err = move |_e| failed.store(true, std::sync::atomic::Ordering::Relaxed);
+    // A stream error that means the device is gone (unplugged, invalidated) lets the mixer reopen it.
+    let err = move |e: cpal::Error| {
+        if std::env::var_os("LIGHTCAST_AUDIO_DEBUG").is_some() {
+            eprintln!("audio stream error (output={output}): {e:?}");
+        }
+        if stream_must_reopen(e.kind()) {
+            failed.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    };
     let config = cfg.config();
     let stream = match cfg.sample_format() {
         cpal::SampleFormat::F32 => dev
@@ -344,6 +359,9 @@ fn mixer(
                 let ok = s.is_some();
                 streams.insert(*id, (kind.clone(), s, failed, Instant::now()));
                 let what = if output { "desktop audio" } else { "microphone" };
+                if std::env::var_os("LIGHTCAST_AUDIO_DEBUG").is_some() {
+                    eprintln!("audio: {what} {} ({})", if replacing { "reopened" } else { "opened" }, if ok { "ok" } else { "failed" });
+                }
                 if !ok {
                     if lost.insert(*id) {
                         crate::health::note(&format!("{what} device not available; trying again every 3 s"));
@@ -405,5 +423,25 @@ fn mixer(
             pcm.extend_from_slice(&((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
         }
         outputs.push_audio(&pcm);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn glitches_do_not_close_a_device() {
+        use cpal::ErrorKind::*;
+        for k in [Xrun, RealtimeDenied, DeviceChanged] {
+            assert!(!super::stream_must_reopen(k), "{k:?}");
+        }
+        for k in [DeviceNotAvailable, StreamInvalidated, HostUnavailable] {
+            assert!(super::stream_must_reopen(k), "{k:?}");
+        }
+    }
+
+    #[test]
+    fn new_meters_start_silent() {
+        let m = super::Meter::default();
+        assert!(m.peak.iter().chain(m.hold.iter()).all(|&db| db < super::METER_MIN_DB));
     }
 }

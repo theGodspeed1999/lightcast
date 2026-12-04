@@ -142,6 +142,13 @@ impl App {
         if screenshot.is_none() {
             crate::hotkeys::start(hotkeys.clone(), hk_failed.clone(), tx, cc.egui_ctx.clone());
             crate::health::start_sampler(video.clone(), outputs.clone());
+            // Windows shutting down ends the program without closing its window: finish any
+            // recording or stream first so the file is complete.
+            let out = outputs.clone();
+            crate::health::watch_session_end(move || {
+                out.shutdown();
+                std::thread::sleep(Duration::from_millis(800));
+            });
             let gpu = cc.wgpu_render_state.as_ref().map(|r| {
                 let i = r.adapter.get_info();
                 format!("\"{}\" backend={:?} type={:?} driver=\"{} {}\"", i.name, i.backend, i.device_type, i.driver, i.driver_info)

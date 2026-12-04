@@ -1,6 +1,6 @@
 [package]
 name = "lightcast"
-version = "0.1.6"
+version = "0.1.7"
 edition = "2021"
 description = "A lightweight screen recorder and live streaming studio"
 
@@ -31,6 +31,7 @@ windows = { version = "0.101", features = [
     "Win32_System_SystemInformation",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
 ] }
 
 [target.'cfg(windows)'.build-dependencies]

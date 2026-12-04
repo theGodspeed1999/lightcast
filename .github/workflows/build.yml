@@ -19,12 +19,19 @@ jobs:
         run: cargo test --locked
       - name: Build release
         run: cargo build --release --locked
+      - name: Build installer
+        shell: bash
+        run: |
+          choco install innosetup -y --no-progress
+          v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" "//DAppVersion=$v" installer/lightcast.iss
       - name: Upload program
         uses: actions/upload-artifact@v4
         with:
           name: lightcast-windows-x64
           path: |
             target/release/lightcast.exe
+            target/installer/LightcastSetup.exe
             README.md
 
   release:
@@ -48,4 +55,4 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${{ github.ref_name }}" target/release/lightcast.exe --repo "${{ github.repository }}" --generate-notes
+        run: gh release create "${{ github.ref_name }}" target/release/lightcast.exe target/installer/LightcastSetup.exe --repo "${{ github.repository }}" --generate-notes
