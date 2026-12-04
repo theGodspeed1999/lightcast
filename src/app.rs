@@ -199,6 +199,7 @@ impl App {
                 let u = crate::update::new();
                 if screenshot.is_none() {
                     crate::update::check(&u);
+                    crate::update::ensure_installed(&u);
                 }
                 u
             },

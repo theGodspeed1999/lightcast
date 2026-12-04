@@ -86,13 +86,17 @@ pub fn check(state: &Shared) {
     let state = state.clone();
     std::thread::spawn(move || {
         let r = fetch_latest();
-        *state.lock().unwrap() = match r {
+        let next = match r {
             Ok(s) => s,
             Err(e) => {
                 crate::health::note(&format!("update check failed: {e}"));
                 State::Failed(e)
             }
         };
+        let mut g = state.lock().unwrap();
+        if !matches!(*g, State::Restarting) {
+            *g = next;
+        }
     });
 }
 
@@ -138,6 +142,60 @@ pub fn cleanup() {
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
     });
+}
+
+fn install_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("Programs").join("Lightcast"))
+}
+
+/// A copy that was just downloaded (not installed) installs itself: it fetches this version's
+/// LightcastSetup.exe from GitHub, checks its checksum, runs it silently (per-user, Start menu entry),
+/// starts the installed copy and closes. The downloaded file is then deleted.
+pub fn ensure_installed(state: &Shared) {
+    if cfg!(debug_assertions) || std::env::var_os("LIGHTCAST_NO_INSTALL").is_some() {
+        return;
+    }
+    let (Ok(exe), Some(dir)) = (exe_path(), install_dir()) else { return };
+    let here = exe.parent().map(|p| p.to_string_lossy().to_lowercase());
+    if here == Some(dir.to_string_lossy().to_lowercase()) {
+        return;
+    }
+    let state = state.clone();
+    std::thread::spawn(move || match install_self(&exe, &dir) {
+        Ok(()) => *state.lock().unwrap() = State::Restarting,
+        Err(e) => crate::health::note(&format!("could not install: {e}")),
+    });
+}
+
+fn install_self(exe: &std::path::Path, dir: &std::path::Path) -> Result<(), String> {
+    let tag = format!("v{}", crate::health::VERSION);
+    let body = curl(&["--max-time", "20", "-H", "Accept: application/vnd.github+json", &format!("https://api.github.com/repos/{REPO}/releases/tags/{tag}")])?;
+    let v: serde_json::Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+    let asset = v["assets"].as_array().and_then(|a| a.iter().find(|x| x["name"] == "LightcastSetup.exe")).ok_or("this release has no installer")?;
+    let url = asset["browser_download_url"].as_str().ok_or("no installer link")?;
+    let sha = asset["digest"].as_str().unwrap_or("").trim_start_matches("sha256:").to_lowercase();
+    if sha.len() != 64 {
+        return Err("installer has no checksum".into());
+    }
+    let setup = std::env::temp_dir().join(format!("LightcastSetup-{}.exe", crate::health::VERSION));
+    let data = curl(&[url])?;
+    std::fs::write(&setup, &data).map_err(|e| format!("cannot save installer: {e}"))?;
+    if sha256_of(&setup)? != sha {
+        let _ = std::fs::remove_file(&setup);
+        return Err("installer did not match its checksum".into());
+    }
+    crate::health::tag("INSTALL", "installing Lightcast into the Start menu");
+    let status = quiet(Command::new(&setup).args(["/VERYSILENT", "/NORESTART", "/SUPPRESSMSGBOXES", "/CLOSEAPPLICATIONS"])).status().map_err(|e| format!("cannot run installer: {e}"))?;
+    let _ = std::fs::remove_file(&setup);
+    let installed = dir.join("lightcast.exe");
+    if !status.success() || !installed.exists() {
+        return Err(format!("installer did not finish ({status})"));
+    }
+    // The installed copy waits for this one to close, then starts.
+    Command::new(&installed).arg("--after-update").arg(std::process::id().to_string()).spawn().map_err(|e| format!("installed, but could not start: {e}"))?;
+    // Remove the downloaded copy once this program has closed.
+    let _ = quiet(Command::new("cmd.exe").args(["/C", "ping -n 6 127.0.0.1 >nul & del /f /q"]).arg(exe)).spawn();
+    Ok(())
 }
 
 /// One release of the program on GitHub.
