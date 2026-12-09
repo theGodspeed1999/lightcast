@@ -1899,27 +1899,32 @@ impl App {
         let mut done = None;
         let failed = self.hk_failed.lock().unwrap().clone();
         ctx.data_mut(|d| d.insert_temp(hk_id("hk_failed"), failed));
-        egui::Window::new("Settings").collapsible(false).default_size([720.0, 480.0]).show(ctx, |ui| {
-            ui.horizontal_top(|ui| {
-                ui.vertical(|ui| {
-                    ui.set_width(130.0);
-                    for (p, n) in [
-                        (Page::General, "General"),
-                        (Page::Stream, "Stream"),
-                        (Page::Output, "Output"),
-                        (Page::Audio, "Audio"),
-                        (Page::Video, "Video"),
-                        (Page::Hotkeys, "Hotkeys"),
-                        (Page::Advanced, "Advanced"),
-                    ] {
-                        if ui.add_sized([125.0, 26.0], egui::Button::selectable(*page == p, n)).clicked() {
-                            *page = p;
+        // Fit inside the Lightcast window: the buttons must always be reachable.
+        let screen = ctx.content_rect().size();
+        let dsize = [(screen.x - 40.0).clamp(420.0, 640.0), ((screen.y - 60.0).clamp(300.0, 440.0) * 0.6).max(200.0)];
+        egui::Window::new("Settings").collapsible(false).resizable(true).default_size(dsize).min_size([420.0, 130.0]).constrain(true).show(ctx, |ui| {
+            let body_h = (ui.available_height() - 52.0).max(60.0);
+            // Everything above the buttons scrolls, so the window can be any height and OK stays visible.
+            egui::ScrollArea::both().id_salt("settings_body").max_height(body_h).auto_shrink([false, false]).show(ui, |ui| {
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(130.0);
+                        for (p, n) in [
+                            (Page::General, "General"),
+                            (Page::Stream, "Stream"),
+                            (Page::Output, "Output"),
+                            (Page::Audio, "Audio"),
+                            (Page::Video, "Video"),
+                            (Page::Hotkeys, "Hotkeys"),
+                            (Page::Advanced, "Advanced"),
+                        ] {
+                            if ui.add_sized([125.0, 26.0], egui::Button::selectable(*page == p, n)).clicked() {
+                                *page = p;
+                            }
                         }
-                    }
-                });
-                ui.separator();
-                ui.vertical(|ui| {
-                    egui::ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
+                    });
+                    ui.separator();
+                    ui.vertical(|ui| {
                         egui::Grid::new("settings").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
                             settings_page(ui, *page, edit, active, &ins, &outs, &coll);
                         });
@@ -1927,7 +1932,7 @@ impl App {
                 });
             });
             ui.separator();
-            ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("OK").clicked() {
                     done = Some(true);
                 }
@@ -1935,7 +1940,7 @@ impl App {
                     done = Some(false);
                 }
                 if active {
-                    ui.label(egui::RichText::new("Some video and output settings can't change while recording or streaming.").color(Color32::GRAY));
+                    ui.label(egui::RichText::new("Some video and output settings can't change while recording or streaming.").small().color(Color32::GRAY));
                 }
             });
         });

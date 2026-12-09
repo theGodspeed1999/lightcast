@@ -58,8 +58,8 @@ fn main() -> eframe::Result<()> {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Lightcast")
-        .with_inner_size([1280.0, 800.0])
-        .with_min_inner_size([900.0, 560.0])
+        .with_inner_size(start_size())
+        .with_min_inner_size([700.0, 480.0])
         .with_icon(window_icon());
     if screenshot.is_some() {
         // A check must never get in the person's way: no focus, and behind other windows.
@@ -131,4 +131,10 @@ fn window_icon() -> egui::IconData {
     let img = image::load_from_memory(include_bytes!("../assets/icon.png")).expect("icon.png").into_rgba8();
     let (width, height) = img.dimensions();
     egui::IconData { rgba: img.into_raw(), width, height }
+}
+
+/// 1280x800, or smaller when the screen is small, so the whole window (and every button) is visible.
+fn start_size() -> [f32; 2] {
+    let (w, h) = capture::primary_monitor_size();
+    [(1280.0f32).min(w as f32 * 0.92), (800.0f32).min(h as f32 * 0.88)]
 }
