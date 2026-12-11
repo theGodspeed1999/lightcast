@@ -94,7 +94,7 @@ impl WorkerSet {
 }
 
 fn spawn(id: u64, kind: SourceKind, shared: Arc<Shared>, env: WorkerEnv) -> Option<Worker> {
-    if matches!(kind, SourceKind::AudioInput { .. } | SourceKind::AudioOutput { .. }) {
+    if matches!(kind, SourceKind::AudioInput { .. } | SourceKind::AudioOutput { .. } | SourceKind::AppAudio { .. }) {
         return None; // the audio mixer opens these itself
     }
     let stop = Arc::new(AtomicBool::new(false));
@@ -175,7 +175,7 @@ fn run(id: u64, kind: SourceKind, shared: Arc<Shared>, env: WorkerEnv, stop: Arc
         SourceKind::Image { path } => run_image(id, &path, &shared, &stop),
         SourceKind::Webcam { device } => run_webcam(id, &device, &shared, &env, &stop),
         SourceKind::Media { path, looping } => run_media(id, &path, looping, &shared, &env, &stop),
-        SourceKind::AudioInput { .. } | SourceKind::AudioOutput { .. } => {}
+        SourceKind::AudioInput { .. } | SourceKind::AudioOutput { .. } | SourceKind::AppAudio { .. } => {}
     }
 }
 

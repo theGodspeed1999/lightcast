@@ -1,6 +1,6 @@
 [package]
 name = "lightcast"
-version = "0.1.9"
+version = "0.1.10"
 edition = "2021"
 description = "A lightweight screen recorder and live streaming studio"
 
@@ -32,7 +32,12 @@ windows = { version = "0.101", features = [
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Kernel",
     "Win32_System_LibraryLoader",
+    "Win32_Media_Audio",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
 ] }
+# The `implement` macro (application audio's completion handler) names this crate directly.
+windows-core = "0.101"
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3"

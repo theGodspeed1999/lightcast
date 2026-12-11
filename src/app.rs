@@ -108,6 +108,8 @@ pub struct App {
     vers: crate::update::VersionsShared,
     upd: crate::update::Shared,
     windows_cache: Vec<String>,
+    /// Running programs for Application Audio Capture: (exe name, process id).
+    apps_cache: Vec<(String, u32)>,
     cams_cache: Option<Vec<String>>,
     cams_job: Option<Arc<Mutex<Option<Vec<String>>>>>,
     cpu: crate::hotkeys::CpuMeter,
@@ -204,6 +206,7 @@ impl App {
                 u
             },
             windows_cache: vec![],
+            apps_cache: vec![],
             cams_cache: None,
             cams_job: None,
             cpu: crate::hotkeys::CpuMeter::new(),
@@ -818,6 +821,9 @@ impl App {
         if let Some((name, kind)) = found {
             if matches!(kind, SourceKind::Window { .. }) {
                 self.windows_cache = crate::capture::windows();
+            }
+            if matches!(kind, SourceKind::AppAudio { .. }) {
+                self.apps_cache = crate::appaudio::list_programs();
             }
             self.props = Some(PropsDialog { source: src, name, kind });
         }
@@ -1561,6 +1567,8 @@ impl App {
         let mut load_cams = false;
         let (ins, outs) = (self.audio.devices_in.lock().unwrap().clone(), self.audio.devices_out.lock().unwrap().clone());
         let windows_cache = self.windows_cache.clone();
+        let mut refresh_apps = false;
+        let apps = self.apps_cache.clone();
         let cams = self.cams_cache.clone();
         let p = self.props.as_mut().unwrap();
         let is_input = matches!(p.kind, SourceKind::AudioInput { .. });
@@ -1686,6 +1694,31 @@ impl App {
                         });
                         ui.end_row();
                     }
+                    SourceKind::AppAudio { exe } => {
+                        ui.label("Program");
+                        ui.horizontal(|ui| {
+                            let shown = if exe.is_empty() { "(choose a program)".to_string() } else { exe.clone() };
+                            egui::ComboBox::from_id_salt("app").width(300.0).selected_text(shown).show_ui(ui, |ui| {
+                                for (n, pid) in &apps {
+                                    ui.selectable_value(exe, n.clone(), format!("{n}  (PID {pid})"));
+                                }
+                            });
+                            if ui.button("Refresh").on_hover_text("Refresh list").clicked() {
+                                refresh_apps = true;
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("");
+                        let note = if !crate::appaudio::supported() {
+                            "Needs Windows 10 version 2004 (build 19041) or newer."
+                        } else if !exe.is_empty() && !apps.iter().any(|(n, _)| crate::appaudio::same_exe(exe, n)) {
+                            "Not running now; its sound is picked up when it starts."
+                        } else {
+                            "Records only this program's sound (and programs it starts)."
+                        };
+                        ui.label(egui::RichText::new(note).color(Color32::GRAY));
+                        ui.end_row();
+                    }
                 }
             });
             ui.separator();
@@ -1700,6 +1733,9 @@ impl App {
         });
         if refresh_windows {
             self.windows_cache = crate::capture::windows();
+        }
+        if refresh_apps {
+            self.apps_cache = crate::appaudio::list_programs();
         }
         // Asking ffmpeg for the cameras takes a moment: do it on a thread so the window keeps drawing.
         if let Some(done) = self.cams_job.as_ref().and_then(|j| j.lock().unwrap().take()) {

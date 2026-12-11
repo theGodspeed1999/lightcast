@@ -1175,7 +1175,7 @@ dependencies = [
 
 [[package]]
 name = "lightcast"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "ab_glyph",
  "cpal",
@@ -1186,6 +1186,7 @@ dependencies = [
  "serde",
  "serde_json",
  "windows 0.101.0",
+ "windows-core 0.101.0",
 ]
 
 [[package]]

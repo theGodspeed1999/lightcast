@@ -16,6 +16,8 @@ pub enum SourceKind {
     Media { path: String, looping: bool },
     AudioInput { device: String },
     AudioOutput { device: String },
+    /// One program's sound only, saved by exe name (e.g. "chrome.exe").
+    AppAudio { exe: String },
 }
 
 impl SourceKind {
@@ -30,17 +32,22 @@ impl SourceKind {
             SourceKind::Media { .. } => "Media Source",
             SourceKind::AudioInput { .. } => "Audio Input Capture",
             SourceKind::AudioOutput { .. } => "Audio Output Capture",
+            SourceKind::AppAudio { .. } => "Application Audio Capture",
         }
     }
     pub fn has_video(&self) -> bool {
-        !matches!(self, SourceKind::AudioInput { .. } | SourceKind::AudioOutput { .. })
+        !matches!(self, SourceKind::AudioInput { .. } | SourceKind::AudioOutput { .. } | SourceKind::AppAudio { .. })
     }
     pub fn has_audio(&self) -> bool {
-        matches!(self, SourceKind::AudioInput { .. } | SourceKind::AudioOutput { .. } | SourceKind::Media { .. })
+        matches!(
+            self,
+            SourceKind::AudioInput { .. } | SourceKind::AudioOutput { .. } | SourceKind::AppAudio { .. } | SourceKind::Media { .. }
+        )
     }
     /// Every kind the "Add source" menu offers, in the original's alphabetical order.
     pub fn templates(canvas: (u32, u32)) -> Vec<SourceKind> {
         vec![
+            SourceKind::AppAudio { exe: String::new() },
             SourceKind::AudioInput { device: String::new() },
             SourceKind::AudioOutput { device: String::new() },
             SourceKind::Color { color: [209, 209, 209, 255], width: canvas.0, height: canvas.1 },
@@ -606,5 +613,16 @@ mod tests {
     fn crf_adjusts_for_resolution() {
         assert_eq!(recording_crf(RecQuality::Small, 1920, 1080), 23);
         assert_eq!(recording_crf(RecQuality::HQ, 1280, 720), 16 - 2);
+    }
+    #[test]
+    fn app_audio_source_saves_and_loads() {
+        let mut c = Collection::new_default((1920, 1080));
+        let old = serde_json::to_string(&c).unwrap();
+        let id = c.add_source("Application Audio Capture", SourceKind::AppAudio { exe: "chrome.exe".into() });
+        let back: Collection = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert_eq!(back.source(id).unwrap().kind, SourceKind::AppAudio { exe: "chrome.exe".into() });
+        assert!(back.source(id).unwrap().kind.has_audio() && !back.source(id).unwrap().kind.has_video());
+        // A file saved before this source kind existed still loads.
+        assert_eq!(serde_json::from_str::<Collection>(&old).unwrap().sources.len(), 3);
     }
 }

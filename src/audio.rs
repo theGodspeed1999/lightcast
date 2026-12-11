@@ -30,7 +30,7 @@ impl AudioBuf {
             q.drain(..drop & !1);
         }
     }
-    fn pull(&self, out: &mut [f32]) {
+    pub(crate) fn pull(&self, out: &mut [f32]) {
         let mut q = self.q.lock().unwrap();
         let n = out.len().min(q.len()) & !1;
         for (o, s) in out.iter_mut().zip(q.drain(..n)) {
@@ -324,8 +324,10 @@ fn mixer(
     state: Arc<AudioState>,
 ) {
     let host = cpal::default_host();
-    // id -> (device key, stream). Streams live on this thread.
-    let mut streams: HashMap<u64, (SourceKind, Option<cpal::Stream>, Arc<std::sync::atomic::AtomicBool>, Instant)> = HashMap::new();
+    // id -> (device key, stream). Streams live on this thread; a cpal stream or an app capture,
+    // kept only so it runs until dropped.
+    let mut streams: HashMap<u64, (SourceKind, Option<Box<dyn std::any::Any>>, Arc<std::sync::atomic::AtomicBool>, Instant)> =
+        HashMap::new();
     let mut lost: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let mut fstate: HashMap<u64, FilterState> = HashMap::new();
     let start = Instant::now();
@@ -344,8 +346,10 @@ fn mixer(
             let (name, output) = match kind {
                 SourceKind::AudioInput { device } => (device.clone(), false),
                 SourceKind::AudioOutput { device } => (device.clone(), true),
+                SourceKind::AppAudio { exe } => (exe.clone(), false),
                 _ => continue,
             };
+            let app = matches!(kind, SourceKind::AppAudio { .. });
             // Not open yet, or it failed to open or its device went away: try again every 3 s.
             let retry = streams
                 .get(id)
@@ -355,17 +359,38 @@ fn mixer(
                 let buf = Arc::new(AudioBuf::default());
                 shared.audio.lock().unwrap().insert(*id, buf.clone());
                 let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let s = open_stream(&host, &name, output, buf, failed.clone());
+                if app && streams.get(id).is_some_and(|(_, s, ..)| s.is_some()) {
+                    crate::health::note("app audio stopped");
+                }
+                // App audio: why it failed (generic text, never the program's name).
+                let mut why = None;
+                let s: Option<Box<dyn std::any::Any>> = if app {
+                    match crate::appaudio::open(&name, buf, failed.clone()) {
+                        Ok(c) => Some(Box::new(c)),
+                        Err(e) => {
+                            why = Some(e);
+                            None
+                        }
+                    }
+                } else {
+                    open_stream(&host, &name, output, buf, failed.clone()).map(|s| Box::new(s) as Box<dyn std::any::Any>)
+                };
                 let ok = s.is_some();
                 streams.insert(*id, (kind.clone(), s, failed, Instant::now()));
-                let what = if output { "desktop audio" } else { "microphone" };
+                let what = if app { "app audio" } else if output { "desktop audio" } else { "microphone" };
                 if std::env::var_os("LIGHTCAST_AUDIO_DEBUG").is_some() {
                     eprintln!("audio: {what} {} ({})", if replacing { "reopened" } else { "opened" }, if ok { "ok" } else { "failed" });
                 }
                 if !ok {
                     if lost.insert(*id) {
-                        crate::health::note(&format!("{what} device not available; trying again every 3 s"));
+                        match why {
+                            Some(w) => crate::health::note(w),
+                            None => crate::health::note(&format!("{what} device not available; trying again every 3 s")),
+                        }
                     }
+                } else if app {
+                    lost.remove(id);
+                    crate::health::note("app audio started");
                 } else if lost.remove(id) {
                     crate::health::note(&format!("{what} device opened again"));
                 } else if replacing {
